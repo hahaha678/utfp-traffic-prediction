@@ -364,7 +364,14 @@ async function exportTrafficReport() {
   exportingTraffic.value = true
   try {
     const token = localStorage.getItem('utfp_token') || ''
-    const resp = await fetch('/api/v1/reports/traffic-export', {
+    const kw = keyword.value.trim()
+    let query = ''
+    if (kw && districts.includes(kw)) {
+      query = `?district=${encodeURIComponent(kw)}`
+    } else if (kw && total.value === 1 && stations.value.length === 1) {
+      query = `?stationId=${encodeURIComponent(stations.value[0].id)}`
+    }
+    const resp = await fetch(`/api/v1/reports/traffic-export${query}`, {
       headers: { Authorization: `Bearer ${token}` }
     })
     if (!resp.ok) {

@@ -71,6 +71,9 @@ public class ReportController {
         String normalizedDistrict = (district != null && !district.isBlank()) ? district.trim() : null;
 
         LambdaQueryWrapper<RoadStation> stationQw = new LambdaQueryWrapper<>();
+        if (stationId != null) {
+            stationQw.eq(RoadStation::getId, stationId);
+        }
         if (normalizedDistrict != null) {
             stationQw.eq(RoadStation::getDistrict, normalizedDistrict);
         }
@@ -82,15 +85,18 @@ public class ReportController {
             }
         }
 
+        boolean hasStationFilter = (stationId != null || normalizedDistrict != null);
         List<TrafficRecord> records;
-        if (stationId == null && normalizedDistrict != null && stationMap.isEmpty()) {
+        if (hasStationFilter && stationMap.isEmpty()) {
             records = Collections.emptyList();
         } else {
             LambdaQueryWrapper<TrafficRecord> recQw = new LambdaQueryWrapper<>();
-            if (stationId != null) {
-                recQw.eq(TrafficRecord::getStationId, stationId);
-            } else if (normalizedDistrict != null) {
-                recQw.in(TrafficRecord::getStationId, stationMap.keySet());
+            if (hasStationFilter) {
+                if (stationMap.size() == 1) {
+                    recQw.eq(TrafficRecord::getStationId, stationMap.keySet().iterator().next());
+                } else {
+                    recQw.in(TrafficRecord::getStationId, stationMap.keySet());
+                }
             }
             recQw.orderByDesc(TrafficRecord::getRecordTime)
                  .last("LIMIT " + safeLimit);

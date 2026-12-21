@@ -1,11 +1,15 @@
 package com.utfp.traffic.security;
 
+import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.mapper.SysUserMapper;
 import io.jsonwebtoken.Claims;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -19,10 +23,23 @@ import java.util.List;
 public class JwtAuthFilter extends OncePerRequestFilter {
     private final JwtUtil jwtUtil;
     private final CacheAndLockService cacheAndLockService;
+    private final SysUserMapper userMapper;
 
     public JwtAuthFilter(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService) {
+        this(jwtUtil, cacheAndLockService, (SysUserMapper) null);
+    }
+
+    @Autowired
+    public JwtAuthFilter(JwtUtil jwtUtil,
+                         CacheAndLockService cacheAndLockService,
+                         ObjectProvider<SysUserMapper> userMapperProvider) {
+        this(jwtUtil, cacheAndLockService, userMapperProvider != null ? userMapperProvider.getIfAvailable() : null);
+    }
+
+    public JwtAuthFilter(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService, SysUserMapper userMapper) {
         this.jwtUtil = jwtUtil;
         this.cacheAndLockService = cacheAndLockService;
+        this.userMapper = userMapper;
     }
 
     @Override
@@ -39,6 +56,21 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                     String username = claims.getSubject();
                     String role = String.valueOf(claims.get("role"));
                     Long userId = ((Number) claims.get("userId")).longValue();
+
+                    if (userMapper != null) {
+                        SysUser dbUser = userMapper.selectById(userId);
+                        if (dbUser == null || !Integer.valueOf(1).equals(dbUser.getStatus())) {
+                            SecurityContextHolder.clearContext();
+                            chain.doFilter(request, response);
+                            return;
+                        }
+                        if (dbUser.getUsername() != null && !dbUser.getUsername().isBlank()) {
+                            username = dbUser.getUsername();
+                        }
+                        if (dbUser.getRole() != null && !dbUser.getRole().isBlank()) {
+                            role = dbUser.getRole();
+                        }
+                    }
 
                     UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
                             new LoginUser(userId, username, role),

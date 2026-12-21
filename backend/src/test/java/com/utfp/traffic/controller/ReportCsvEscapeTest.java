@@ -1,12 +1,41 @@
 package com.utfp.traffic.controller;
 
+import com.utfp.traffic.mapper.CongestionAlertMapper;
+import com.utfp.traffic.mapper.RoadStationMapper;
+import com.utfp.traffic.mapper.SysAuditLogMapper;
+import com.utfp.traffic.mapper.SysUserMapper;
+import com.utfp.traffic.mapper.TrafficRecordMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.ResponseEntity;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 class ReportCsvEscapeTest {
+
+    @Test
+    void mismatchedStationAndDistrictReturnsHeaderOnlyWithoutBlankRows() {
+        RoadStationMapper stationMapper = mock(RoadStationMapper.class);
+        TrafficRecordMapper recordMapper = mock(TrafficRecordMapper.class);
+        CongestionAlertMapper alertMapper = mock(CongestionAlertMapper.class);
+        SysUserMapper userMapper = mock(SysUserMapper.class);
+        SysAuditLogMapper auditLogMapper = mock(SysAuditLogMapper.class);
+
+        when(stationMapper.selectList(any())).thenReturn(Collections.emptyList());
+        ReportController controller = new ReportController(
+                stationMapper, recordMapper, alertMapper, userMapper, auditLogMapper);
+
+        ResponseEntity<byte[]> resp = controller.exportTrafficReport(1L, "市中区", 10, null, null);
+        assertEquals(200, resp.getStatusCode().value());
+        String csv = new String(resp.getBody(), StandardCharsets.UTF_8).replace("\uFEFF", "").trim();
+        assertEquals("卡口编号,卡口名称,行政区,采集时间,车流量(辆/h),平均车速(km/h),车道占有率(%),拥堵等级", csv);
+        verifyNoInteractions(recordMapper);
+    }
 
     @Test
     void nullAndEmptyReturnEmptyString() {

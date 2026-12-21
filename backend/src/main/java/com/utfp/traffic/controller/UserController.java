@@ -26,7 +26,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
-@Tag(name = "8. 用户与角色管理（仅 ADMIN）", description = "系统账号的查询、新增、编辑、启停、密码重置与安全删除")
+@Tag(name = "9. 用户与角色管理（仅 ADMIN）", description = "系统账号的查询、新增、编辑、启停、密码重置与安全删除")
 @RestController
 @RequestMapping("/api/v1/users")
 @PreAuthorize("hasRole('ADMIN')")

@@ -1,9 +1,12 @@
 package com.utfp.traffic.config;
 
+import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.security.JwtUtil;
 import io.jsonwebtoken.Claims;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
@@ -27,10 +30,14 @@ import java.util.List;
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final JwtUtil jwtUtil;
     private final CacheAndLockService cacheAndLockService;
+    private final SysUserMapper userMapper;
 
-    public WebSocketConfig(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService) {
+    public WebSocketConfig(JwtUtil jwtUtil,
+                           CacheAndLockService cacheAndLockService,
+                           ObjectProvider<SysUserMapper> userMapperProvider) {
         this.jwtUtil = jwtUtil;
         this.cacheAndLockService = cacheAndLockService;
+        this.userMapper = userMapperProvider != null ? userMapperProvider.getIfAvailable() : null;
     }
 
     @Override
@@ -47,16 +54,24 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureClientInboundChannel(ChannelRegistration registration) {
-        registration.interceptors(new StompJwtChannelInterceptor(jwtUtil, cacheAndLockService));
+        registration.interceptors(new StompJwtChannelInterceptor(jwtUtil, cacheAndLockService, userMapper));
     }
 
     public static class StompJwtChannelInterceptor implements ChannelInterceptor {
         private final JwtUtil jwtUtil;
         private final CacheAndLockService cacheAndLockService;
+        private final SysUserMapper userMapper;
 
         public StompJwtChannelInterceptor(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService) {
+            this(jwtUtil, cacheAndLockService, null);
+        }
+
+        public StompJwtChannelInterceptor(JwtUtil jwtUtil,
+                                          CacheAndLockService cacheAndLockService,
+                                          SysUserMapper userMapper) {
             this.jwtUtil = jwtUtil;
             this.cacheAndLockService = cacheAndLockService;
+            this.userMapper = userMapper;
         }
 
         @Override
@@ -77,19 +92,35 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 if (cacheAndLockService.isTokenBlacklisted(token)) {
                     throw new MessagingException("WebSocket 鉴权失败：Token 已吊销");
                 }
+                final Claims claims;
                 try {
-                    Claims claims = jwtUtil.parseToken(token);
-                    String username = claims.getSubject();
-                    String role = String.valueOf(claims.get("role"));
-                    Long userId = ((Number) claims.get("userId")).longValue();
-                    accessor.setUser(new UsernamePasswordAuthenticationToken(
-                            new JwtAuthFilter.LoginUser(userId, username, role),
-                            null,
-                            List.of(new SimpleGrantedAuthority("ROLE_" + role))
-                    ));
+                    claims = jwtUtil.parseToken(token);
                 } catch (Exception ex) {
                     throw new MessagingException("WebSocket 鉴权失败：Token 无效或已过期", ex);
                 }
+
+                String username = claims.getSubject();
+                String role = String.valueOf(claims.get("role"));
+                Long userId = ((Number) claims.get("userId")).longValue();
+
+                if (userMapper != null) {
+                    SysUser dbUser = userMapper.selectById(userId);
+                    if (dbUser == null || !Integer.valueOf(1).equals(dbUser.getStatus())) {
+                        throw new MessagingException("WebSocket 鉴权失败：账号不存在或已被停用");
+                    }
+                    if (dbUser.getUsername() != null && !dbUser.getUsername().isBlank()) {
+                        username = dbUser.getUsername();
+                    }
+                    if (dbUser.getRole() != null && !dbUser.getRole().isBlank()) {
+                        role = dbUser.getRole();
+                    }
+                }
+
+                accessor.setUser(new UsernamePasswordAuthenticationToken(
+                        new JwtAuthFilter.LoginUser(userId, username, role),
+                        null,
+                        List.of(new SimpleGrantedAuthority("ROLE_" + role))
+                ));
             }
             return message;
         }

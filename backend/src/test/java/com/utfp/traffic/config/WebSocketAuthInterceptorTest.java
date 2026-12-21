@@ -1,6 +1,8 @@
 package com.utfp.traffic.config;
 
+import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.security.JwtUtil;
 import org.junit.jupiter.api.Test;
@@ -99,5 +101,24 @@ class WebSocketAuthInterceptorTest {
 
         Message<byte[]> msg = buildStompMessage(StompCommand.SUBSCRIBE, null);
         assertSame(msg, interceptor.preSend(msg, null));
+    }
+
+    @Test
+    void connectWithDisabledDatabaseUserIsRejected() {
+        JwtUtil jwtUtil = new JwtUtil(TEST_SECRET, 24);
+        SysUserMapper userMapper = org.mockito.Mockito.mock(SysUserMapper.class);
+        SysUser disabled = new SysUser();
+        disabled.setId(2L);
+        disabled.setUsername("dispatcher");
+        disabled.setRole("DISPATCHER");
+        disabled.setStatus(0);
+        org.mockito.Mockito.when(userMapper.selectById(2L)).thenReturn(disabled);
+
+        WebSocketConfig.StompJwtChannelInterceptor interceptor =
+                new WebSocketConfig.StompJwtChannelInterceptor(jwtUtil, createLocalCache(), userMapper);
+        String token = jwtUtil.generateToken(2L, "dispatcher", "DISPATCHER");
+
+        Message<byte[]> msg = buildStompMessage(StompCommand.CONNECT, "Bearer " + token);
+        assertThrows(MessagingException.class, () -> interceptor.preSend(msg, null));
     }
 }
