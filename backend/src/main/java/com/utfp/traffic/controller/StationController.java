@@ -427,7 +427,7 @@ public class StationController {
     }
 
     private void evictDashboardCache() {
-        cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY, DashboardController.CACHE_KEY_MAP_STATIONS);
+        cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY, DashboardController.CACHE_KEY_MAP_STATIONS, DashboardController.CACHE_KEY_DISTRICT_RANKING);
     }
 
     private void writeAuditLog(Authentication auth, HttpServletRequest httpReq, String action, String target) {

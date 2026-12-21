@@ -12,6 +12,7 @@
           <el-badge v-if="unreadAlerts > 0" :value="unreadAlerts" class="nav-badge" />
         </el-menu-item>
         <el-menu-item index="/stations">卡口与数据管理</el-menu-item>
+        <el-menu-item v-if="isAdmin" index="/users">用户管理</el-menu-item>
         <el-menu-item v-if="isAdmin" index="/audit-logs">安全审计日志</el-menu-item>
       </el-menu>
       <div class="user-box">

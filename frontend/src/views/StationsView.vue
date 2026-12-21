@@ -16,6 +16,9 @@
             style="width: 200px"
             @input="onSearchInput"
           />
+          <el-button :loading="exportingTraffic" @click="exportTrafficReport">
+            导出流量报表
+          </el-button>
           <el-button :loading="downloadingTemplate" @click="downloadTemplate">
             下载 CSV 模板
           </el-button>
@@ -163,6 +166,7 @@ const page = ref(1)
 const pageSize = ref(10)
 const total = ref(0)
 const loading = ref(false)
+const exportingTraffic = ref(false)
 const downloadingTemplate = ref(false)
 const dialogVisible = ref(false)
 const isEdit = ref(false)
@@ -354,6 +358,33 @@ async function removeStation(row) {
   await http.delete(`/stations/${row.id}`)
   ElMessage.success('已删除')
   await loadStations()
+}
+
+async function exportTrafficReport() {
+  exportingTraffic.value = true
+  try {
+    const token = localStorage.getItem('utfp_token') || ''
+    const resp = await fetch('/api/v1/reports/traffic-export', {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    if (!resp.ok) {
+      throw new Error(`流量报表导出失败 (${resp.status})`)
+    }
+    const blob = await resp.blob()
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'traffic_report.csv'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    ElMessage.success('流量统计报表导出成功')
+  } catch (e) {
+    ElMessage.error(e.message || '流量统计报表导出失败')
+  } finally {
+    exportingTraffic.value = false
+  }
 }
 
 async function downloadTemplate() {

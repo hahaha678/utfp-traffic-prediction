@@ -11,6 +11,7 @@ import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
+import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -27,6 +28,7 @@ import java.util.*;
 public class DashboardController {
     public static final String CACHE_KEY_SUMMARY = "utfp:dashboard:summary";
     public static final String CACHE_KEY_MAP_STATIONS = "utfp:dashboard:map-stations";
+    public static final String CACHE_KEY_DISTRICT_RANKING = "utfp:dashboard:district-ranking";
     private static final Duration DASHBOARD_TTL = Duration.ofSeconds(30);
 
     private final RoadStationMapper stationMapper;
@@ -47,6 +49,7 @@ public class DashboardController {
         this.objectMapper = objectMapper;
     }
 
+    @Operation(summary = "获取大屏核心 KPI 汇总", description = "统计启用卡口近 24h 累计车流量、路网平均车速、拥堵/缓行卡口数及待处理预警数（30s 缓存）")
     @GetMapping("/summary")
     public ApiResponse<Map<String, Object>> summary() {
         String cached = cacheAndLockService.getCache(CACHE_KEY_SUMMARY);
@@ -112,6 +115,7 @@ public class DashboardController {
         return ApiResponse.ok(result);
     }
 
+    @Operation(summary = "获取地图监测卡口实时态势", description = "返回全部启用卡口坐标、阈值及最新车流量、车速与拥堵状态（30s 缓存）")
     @GetMapping("/map-stations")
     public ApiResponse<List<Map<String, Object>>> mapStations() {
         String cached = cacheAndLockService.getCache(CACHE_KEY_MAP_STATIONS);
@@ -150,6 +154,109 @@ public class DashboardController {
 
         try {
             cacheAndLockService.putCache(CACHE_KEY_MAP_STATIONS, objectMapper.writeValueAsString(result), DASHBOARD_TTL);
+        } catch (Exception ignored) {}
+
+        return ApiResponse.ok(result);
+    }
+
+    @Operation(summary = "获取各行政区拥堵排名", description = "按行政区聚合启用卡口最新实时状态，计算平均负载率与综合拥堵指数并降序排列（30s 缓存）")
+    @GetMapping("/district-ranking")
+    public ApiResponse<List<Map<String, Object>>> districtRanking() {
+        String cached = cacheAndLockService.getCache(CACHE_KEY_DISTRICT_RANKING);
+        if (cached != null) {
+            try {
+                List<Map<String, Object>> parsed = objectMapper.readValue(cached, new TypeReference<>() {});
+                return ApiResponse.ok(parsed);
+            } catch (Exception ignored) {}
+        }
+
+        List<RoadStation> stations = stationMapper.selectList(
+                new LambdaQueryWrapper<RoadStation>().eq(RoadStation::getStatus, 1));
+
+        Map<String, List<RoadStation>> grouped = new LinkedHashMap<>();
+        for (RoadStation s : stations) {
+            String district = (s.getDistrict() != null && !s.getDistrict().isBlank())
+                    ? s.getDistrict().trim()
+                    : "未分区";
+            grouped.computeIfAbsent(district, k -> new ArrayList<>()).add(s);
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map.Entry<String, List<RoadStation>> entry : grouped.entrySet()) {
+            String district = entry.getKey();
+            List<RoadStation> groupStations = entry.getValue();
+            int stationCount = groupStations.size();
+            int congestedCount = 0;
+            int slowCount = 0;
+            long flowSum = 0;
+            int flowCnt = 0;
+            double speedSum = 0.0;
+            int speedCnt = 0;
+            double loadRatioSum = 0.0;
+            int loadRatioCnt = 0;
+
+            for (RoadStation s : groupStations) {
+                TrafficRecord latest = recordMapper.selectOne(
+                        new LambdaQueryWrapper<TrafficRecord>()
+                                .eq(TrafficRecord::getStationId, s.getId())
+                                .orderByDesc(TrafficRecord::getRecordTime)
+                                .last("LIMIT 1"));
+                if (latest != null) {
+                    if (latest.getCongestionLevel() != null) {
+                        if (latest.getCongestionLevel() == 2) congestedCount++;
+                        else if (latest.getCongestionLevel() == 1) slowCount++;
+                    }
+                    if (latest.getFlowCount() != null) {
+                        flowSum += latest.getFlowCount();
+                        flowCnt++;
+                        if (s.getFlowThreshold() != null && s.getFlowThreshold() > 0) {
+                            loadRatioSum += (latest.getFlowCount() * 100.0) / s.getFlowThreshold();
+                            loadRatioCnt++;
+                        }
+                    }
+                    if (latest.getAvgSpeed() != null) {
+                        speedSum += latest.getAvgSpeed().doubleValue();
+                        speedCnt++;
+                    }
+                }
+            }
+
+            int avgFlow = flowCnt > 0 ? (int) Math.round((double) flowSum / flowCnt) : 0;
+            double avgSpeed = speedCnt > 0
+                    ? BigDecimal.valueOf(speedSum / speedCnt).setScale(1, RoundingMode.HALF_UP).doubleValue()
+                    : 0.0;
+            double loadRatio = loadRatioCnt > 0
+                    ? BigDecimal.valueOf(loadRatioSum / loadRatioCnt).setScale(1, RoundingMode.HALF_UP).doubleValue()
+                    : 0.0;
+            double severityScore = stationCount > 0
+                    ? (congestedCount * 100.0 + slowCount * 50.0) / stationCount
+                    : 0.0;
+            double congestionIndex = BigDecimal.valueOf(loadRatio * 0.7 + severityScore * 0.3)
+                    .setScale(1, RoundingMode.HALF_UP)
+                    .doubleValue();
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("district", district);
+            item.put("stationCount", stationCount);
+            item.put("congestedCount", congestedCount);
+            item.put("slowCount", slowCount);
+            item.put("avgFlow", avgFlow);
+            item.put("avgSpeed", avgSpeed);
+            item.put("loadRatio", loadRatio);
+            item.put("congestionIndex", congestionIndex);
+            result.add(item);
+        }
+
+        result.sort((a, b) -> {
+            int cmp = Double.compare(((Number) b.get("loadRatio")).doubleValue(), ((Number) a.get("loadRatio")).doubleValue());
+            if (cmp != 0) return cmp;
+            cmp = Integer.compare(((Number) b.get("congestedCount")).intValue(), ((Number) a.get("congestedCount")).intValue());
+            if (cmp != 0) return cmp;
+            return String.valueOf(a.get("district")).compareTo(String.valueOf(b.get("district")));
+        });
+
+        try {
+            cacheAndLockService.putCache(CACHE_KEY_DISTRICT_RANKING, objectMapper.writeValueAsString(result), DASHBOARD_TTL);
         } catch (Exception ignored) {}
 
         return ApiResponse.ok(result);

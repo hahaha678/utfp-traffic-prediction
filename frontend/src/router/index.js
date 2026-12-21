@@ -20,6 +20,12 @@ const routes = [
         name: 'AuditLogs',
         component: () => import('../views/AuditLogsView.vue'),
         meta: { requiresAdmin: true }
+      },
+      {
+        path: 'users',
+        name: 'Users',
+        component: () => import('../views/UsersView.vue'),
+        meta: { requiresAdmin: true }
       }
     ]
   }

@@ -5,11 +5,16 @@
         <template #header>
           <div class="between">
             <strong>拥堵预警工单列表</strong>
-            <el-radio-group v-model="statusFilter" size="small" @change="onStatusFilterChange">
-              <el-radio-button :value="null">全部</el-radio-button>
-              <el-radio-button :value="0">待处理</el-radio-button>
-              <el-radio-button :value="1">已处理</el-radio-button>
-            </el-radio-group>
+            <div class="header-actions">
+              <el-radio-group v-model="statusFilter" size="small" @change="onStatusFilterChange">
+                <el-radio-button :value="null">全部</el-radio-button>
+                <el-radio-button :value="0">待处理</el-radio-button>
+                <el-radio-button :value="1">已处理</el-radio-button>
+              </el-radio-group>
+              <el-button size="small" :loading="exportingAlerts" @click="exportAlertsReport">
+                导出预警报表
+              </el-button>
+            </div>
           </div>
         </template>
         <div v-if="alerts.length" class="alert-list">
@@ -177,6 +182,7 @@ const aiMode = ref('')
 const handleNote = ref('')
 const streaming = ref(false)
 const submitting = ref(false)
+const exportingAlerts = ref(false)
 const chatQuestion = ref('')
 const chatStreaming = ref(false)
 const chatTurns = ref([])
@@ -232,6 +238,34 @@ function stopChatStreaming() {
 function onStatusFilterChange() {
   page.value = 1
   loadAlerts()
+}
+
+async function exportAlertsReport() {
+  exportingAlerts.value = true
+  try {
+    const token = localStorage.getItem('utfp_token') || ''
+    const query = statusFilter.value !== null ? `?status=${encodeURIComponent(statusFilter.value)}` : ''
+    const resp = await fetch(`/api/v1/reports/alerts-export${query}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    if (!resp.ok) {
+      throw new Error(`预警报表导出失败 (${resp.status})`)
+    }
+    const blob = await resp.blob()
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'alerts_report.csv'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    ElMessage.success('预警统计报表导出成功')
+  } catch (e) {
+    ElMessage.error(e.message || '预警统计报表导出失败')
+  } finally {
+    exportingAlerts.value = false
+  }
 }
 
 function pickInitialAlert(list) {
@@ -485,6 +519,7 @@ onUnmounted(() => {
 
 <style scoped>
 .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .card-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .district-badge {
   font-size: 11px;

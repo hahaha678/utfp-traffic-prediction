@@ -1,0 +1,195 @@
+package com.utfp.traffic.controller;
+
+import com.utfp.traffic.common.ApiResponse;
+import com.utfp.traffic.entity.SysAuditLog;
+import com.utfp.traffic.entity.SysUser;
+import com.utfp.traffic.mapper.CongestionAlertMapper;
+import com.utfp.traffic.mapper.PredictionTaskMapper;
+import com.utfp.traffic.mapper.SysAuditLogMapper;
+import com.utfp.traffic.mapper.SysUserMapper;
+import com.utfp.traffic.security.JwtAuthFilter;
+import jakarta.servlet.http.HttpServletRequest;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class UserControllerTest {
+
+    @Mock
+    private SysUserMapper userMapper;
+    @Mock
+    private SysAuditLogMapper auditLogMapper;
+    @Mock
+    private PredictionTaskMapper predictionTaskMapper;
+    @Mock
+    private CongestionAlertMapper congestionAlertMapper;
+    @Mock
+    private PasswordEncoder passwordEncoder;
+    @Mock
+    private HttpServletRequest httpReq;
+
+    private UserController controller;
+    private Authentication adminAuth;
+
+    @BeforeEach
+    void setUp() {
+        controller = new UserController(
+                userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper, passwordEncoder);
+        JwtAuthFilter.LoginUser principal = new JwtAuthFilter.LoginUser(1L, "admin", "ADMIN");
+        adminAuth = new UsernamePasswordAuthenticationToken(principal, null, List.of());
+    }
+
+    @Test
+    void listReturnsMaskedUserVOsAndClampsPagination() {
+        SysUser u = new SysUser();
+        u.setId(1L);
+        u.setUsername("admin");
+        u.setPasswordHash("$2a$10$secretHashMustNotLeak");
+        u.setRealName("系统管理员");
+        u.setRole("ADMIN");
+        u.setStatus(1);
+        u.setCreatedAt(LocalDateTime.of(2026, 1, 1, 8, 0));
+
+        when(userMapper.selectCount(any())).thenReturn(1L);
+        when(userMapper.selectList(any())).thenReturn(List.of(u));
+
+        ApiResponse<Map<String, Object>> resp = controller.list(null, null, null, 0, 500);
+        assertEquals(200, resp.getCode());
+        Map<String, Object> data = resp.getData();
+        assertEquals(1L, data.get("total"));
+        assertEquals(1, data.get("page"));
+        assertEquals(100, data.get("size"));
+        @SuppressWarnings("unchecked")
+        List<UserController.UserVO> records = (List<UserController.UserVO>) data.get("records");
+        assertEquals(1, records.size());
+        assertEquals("admin", records.get(0).username());
+        assertEquals("系统管理员", records.get(0).realName());
+    }
+
+    @Test
+    void createValidatesInputsAndEncodesPassword() {
+        when(userMapper.selectCount(any())).thenReturn(0L);
+        when(passwordEncoder.encode("secret123")).thenReturn("$2a$encoded");
+        when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
+        doAnswer(inv -> {
+            SysUser inserted = inv.getArgument(0);
+            inserted.setId(99L);
+            return 1;
+        }).when(userMapper).insert(any(SysUser.class));
+
+        ApiResponse<UserController.UserVO> resp = controller.create(
+                new UserController.CreateUserRequest("  op1  ", "secret123", "调度员1", "dispatcher", null),
+                adminAuth, httpReq);
+        assertEquals(200, resp.getCode());
+        assertEquals("op1", resp.getData().username());
+        assertEquals("DISPATCHER", resp.getData().role());
+        assertEquals(1, resp.getData().status());
+        verify(auditLogMapper, times(1)).insert(any(SysAuditLog.class));
+
+        assertThrows(IllegalArgumentException.class, () -> controller.create(
+                new UserController.CreateUserRequest("op2", "123", "短密码", "DISPATCHER", 1),
+                adminAuth, httpReq));
+    }
+
+    @Test
+    void updateBlocksSelfDisableAndSelfDemotionAndLastAdminDisable() {
+        SysUser self = new SysUser();
+        self.setId(1L);
+        self.setUsername("admin");
+        self.setRealName("管理员");
+        self.setRole("ADMIN");
+        self.setStatus(1);
+        when(userMapper.selectById(1L)).thenReturn(self);
+
+        IllegalArgumentException disableSelf = assertThrows(IllegalArgumentException.class, () ->
+                controller.update(1L, new UserController.UpdateUserRequest(null, null, 0), adminAuth, httpReq));
+        assertTrue(disableSelf.getMessage().contains("停用当前登录"));
+
+        IllegalArgumentException demoteSelf = assertThrows(IllegalArgumentException.class, () ->
+                controller.update(1L, new UserController.UpdateUserRequest(null, "DISPATCHER", null), adminAuth, httpReq));
+        assertTrue(demoteSelf.getMessage().contains("降级"));
+
+        SysUser otherAdmin = new SysUser();
+        otherAdmin.setId(2L);
+        otherAdmin.setUsername("admin2");
+        otherAdmin.setRealName("副管理员");
+        otherAdmin.setRole("ADMIN");
+        otherAdmin.setStatus(1);
+        when(userMapper.selectById(2L)).thenReturn(otherAdmin);
+        when(userMapper.selectCount(any())).thenReturn(0L);
+
+        IllegalArgumentException lastAdmin = assertThrows(IllegalArgumentException.class, () ->
+                controller.update(2L, new UserController.UpdateUserRequest(null, null, 0), adminAuth, httpReq));
+        assertTrue(lastAdmin.getMessage().contains("最后一个管理员"));
+    }
+
+    @Test
+    void deleteBlocksSelfBuiltinAdminAndRelatedRecords() {
+        SysUser self = new SysUser();
+        self.setId(1L);
+        self.setUsername("admin");
+        self.setRole("ADMIN");
+        self.setStatus(1);
+        when(userMapper.selectById(1L)).thenReturn(self);
+
+        assertThrows(IllegalArgumentException.class, () -> controller.delete(1L, adminAuth, httpReq));
+
+        SysUser builtinAdmin = new SysUser();
+        builtinAdmin.setId(10L);
+        builtinAdmin.setUsername("Admin");
+        builtinAdmin.setRole("ADMIN");
+        builtinAdmin.setStatus(1);
+        when(userMapper.selectById(10L)).thenReturn(builtinAdmin);
+
+        IllegalArgumentException builtinEx = assertThrows(IllegalArgumentException.class,
+                () -> controller.delete(10L, adminAuth, httpReq));
+        assertTrue(builtinEx.getMessage().contains("内置 admin"));
+
+        SysUser dispatcherWithAlert = new SysUser();
+        dispatcherWithAlert.setId(20L);
+        dispatcherWithAlert.setUsername("disp1");
+        dispatcherWithAlert.setRole("DISPATCHER");
+        dispatcherWithAlert.setStatus(1);
+        when(userMapper.selectById(20L)).thenReturn(dispatcherWithAlert);
+        when(predictionTaskMapper.selectCount(any())).thenReturn(0L);
+        when(congestionAlertMapper.selectCount(any())).thenReturn(2L);
+
+        IllegalArgumentException linkedEx = assertThrows(IllegalArgumentException.class,
+                () -> controller.delete(20L, adminAuth, httpReq));
+        assertTrue(linkedEx.getMessage().contains("停用账号而非删除"));
+    }
+
+    @Test
+    void resetPasswordValidatesMinLengthAndUpdatesHash() {
+        SysUser user = new SysUser();
+        user.setId(5L);
+        user.setUsername("disp");
+        when(userMapper.selectById(5L)).thenReturn(user);
+
+        assertThrows(IllegalArgumentException.class, () ->
+                controller.resetPassword(5L, new UserController.ResetPasswordRequest("12345"), adminAuth, httpReq));
+
+        when(passwordEncoder.encode("newPass123")).thenReturn("$2a$newHash");
+        when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
+
+        ApiResponse<Void> resp = controller.resetPassword(
+                5L, new UserController.ResetPasswordRequest("newPass123"), adminAuth, httpReq);
+        assertEquals(200, resp.getCode());
+        assertEquals("$2a$newHash", user.getPasswordHash());
+        verify(userMapper, times(1)).updateById(user);
+    }
+}
