@@ -1,0 +1,306 @@
+package com.utfp.traffic.controller;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.utfp.traffic.client.PythonPredictClient;
+import com.utfp.traffic.common.ApiResponse;
+import com.utfp.traffic.entity.CongestionAlert;
+import com.utfp.traffic.entity.PredictionTask;
+import com.utfp.traffic.entity.RoadStation;
+import com.utfp.traffic.entity.TrafficRecord;
+import com.utfp.traffic.mapper.CongestionAlertMapper;
+import com.utfp.traffic.mapper.PredictionTaskMapper;
+import com.utfp.traffic.mapper.RoadStationMapper;
+import com.utfp.traffic.mapper.TrafficRecordMapper;
+import com.utfp.traffic.security.JwtAuthFilter;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+
+import java.math.BigDecimal;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+
+@Tag(name = "4. 短时交通流量预测与评估", description = "单模型/双模型时空对比预测与历史评估记录")
+@RestController
+@RequestMapping("/api/v1/predictions")
+public class PredictionController {
+    private final RoadStationMapper stationMapper;
+    private final TrafficRecordMapper recordMapper;
+    private final PredictionTaskMapper taskMapper;
+    private final CongestionAlertMapper alertMapper;
+    private final PythonPredictClient predictClient;
+    private final ObjectMapper objectMapper;
+
+    public PredictionController(RoadStationMapper stationMapper, TrafficRecordMapper recordMapper,
+                                PredictionTaskMapper taskMapper, CongestionAlertMapper alertMapper,
+                                PythonPredictClient predictClient, ObjectMapper objectMapper) {
+        this.stationMapper = stationMapper;
+        this.recordMapper = recordMapper;
+        this.taskMapper = taskMapper;
+        this.alertMapper = alertMapper;
+        this.predictClient = predictClient;
+        this.objectMapper = objectMapper;
+    }
+
+    @PostMapping("/run")
+    public ApiResponse<Map<String, Object>> run(@Valid @RequestBody RunPredictReq req, Authentication auth) throws Exception {
+        RoadStation station = stationMapper.selectById(req.stationId());
+        if (station == null) return ApiResponse.fail(404, "目标卡口不存在");
+
+        List<TrafficRecord> rows = recordMapper.selectList(
+                new LambdaQueryWrapper<TrafficRecord>()
+                        .eq(TrafficRecord::getStationId, station.getId())
+                        .orderByDesc(TrafficRecord::getRecordTime)
+                        .last("LIMIT 96"));
+        if (rows.size() < 4) return ApiResponse.fail(400, "该卡口历史数据不足，请先导入流量记录");
+        Collections.reverse(rows);
+
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        List<Map<String, Object>> histPayload = new ArrayList<>();
+        for (TrafficRecord r : rows) {
+            histPayload.add(Map.of("time", r.getRecordTime().format(fmt), "flow", r.getFlowCount()));
+        }
+
+        String modelName = req.modelName() == null ? "MLP_NN" : req.modelName();
+        PythonPredictClient.PredictResult res = predictClient.predict(station.getId(), modelName, req.horizonSteps(), histPayload);
+
+        JwtAuthFilter.LoginUser user = (JwtAuthFilter.LoginUser) auth.getPrincipal();
+        PredictionTask task = new PredictionTask();
+        task.setStationId(station.getId());
+        task.setUserId(user.userId());
+        task.setModelName(res.modelUsed());
+        task.setHorizonSteps(req.horizonSteps());
+        task.setPredictedSeries(objectMapper.writeValueAsString(res.predictedSeries()));
+        task.setMae(BigDecimal.valueOf(res.mae()));
+        task.setRmse(BigDecimal.valueOf(res.rmse()));
+        task.setMape(BigDecimal.valueOf(res.mape()));
+        taskMapper.insert(task);
+
+        int peakFlow = res.predictedSeries().stream()
+                .mapToInt(p -> ((Number) p.get("flow")).intValue())
+                .max().orElse(0);
+        String peakTime = res.predictedSeries().stream()
+                .filter(p -> ((Number) p.get("flow")).intValue() == peakFlow)
+                .map(p -> String.valueOf(p.get("time")))
+                .findFirst().orElse("");
+
+        boolean alertTriggered = peakFlow > station.getFlowThreshold();
+        Long alertId = null;
+        boolean duplicateDetected = false;
+        Long existingAlertId = null;
+        String existingAlertTime = null;
+        if (alertTriggered && Boolean.TRUE.equals(req.autoAlert())) {
+            String msg = String.format("%s 模型预测 %s 流量将达 %d 辆/h，超出警戒阈值 %d 辆/h。",
+                    res.modelUsed(), peakTime, peakFlow, station.getFlowThreshold());
+            AlertCheckResult check = tryCreatePredictedAlert(
+                    station, task.getId(), peakFlow, station.getFlowThreshold(), msg);
+            alertId = check.alertId();
+            duplicateDetected = check.duplicateDetected();
+            existingAlertId = check.existingAlertId();
+            existingAlertTime = check.existingAlertTime();
+        }
+
+        // 返回最近 16 个历史点用于前端拼接画图
+        List<Map<String, Object>> recentHist = new ArrayList<>();
+        int startIdx = Math.max(0, rows.size() - 16);
+        DateTimeFormatter hm = DateTimeFormatter.ofPattern("HH:mm");
+        for (int i = startIdx; i < rows.size(); i++) {
+            recentHist.add(Map.of("time", rows.get(i).getRecordTime().format(hm), "flow", rows.get(i).getFlowCount()));
+        }
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("taskId", task.getId());
+        data.put("stationId", station.getId());
+        data.put("stationName", station.getStationName());
+        data.put("modelName", res.modelUsed());
+        data.put("fallback", res.fallback());
+        data.put("threshold", station.getFlowThreshold());
+        data.put("recentHistory", recentHist);
+        data.put("predictedSeries", res.predictedSeries());
+        data.put("peakFlow", peakFlow);
+        data.put("peakTime", peakTime);
+        data.put("metrics", Map.of("mae", res.mae(), "rmse", res.rmse(), "mape", res.mape()));
+        data.put("alertTriggered", alertTriggered);
+        data.put("alertId", alertId);
+        data.put("duplicateDetected", duplicateDetected);
+        data.put("existingAlertId", existingAlertId);
+        data.put("existingAlertTime", existingAlertTime);
+        return ApiResponse.ok(data);
+    }
+
+    @PostMapping("/compare")
+    public ApiResponse<Map<String, Object>> compare(@Valid @RequestBody ComparePredictReq req, Authentication auth) throws Exception {
+        RoadStation station = stationMapper.selectById(req.stationId());
+        if (station == null) return ApiResponse.fail(404, "目标卡口不存在");
+
+        List<TrafficRecord> rows = recordMapper.selectList(
+                new LambdaQueryWrapper<TrafficRecord>()
+                        .eq(TrafficRecord::getStationId, station.getId())
+                        .orderByDesc(TrafficRecord::getRecordTime)
+                        .last("LIMIT 96"));
+        if (rows.size() < 4) return ApiResponse.fail(400, "该卡口历史数据不足，请先导入流量记录");
+        Collections.reverse(rows);
+
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        List<Map<String, Object>> histPayload = new ArrayList<>();
+        for (TrafficRecord r : rows) {
+            histPayload.add(Map.of("time", r.getRecordTime().format(fmt), "flow", r.getFlowCount()));
+        }
+
+        // 查询同区域其他活跃卡口的最新流量作为空间邻域特征
+        List<Double> neighborFlows = new ArrayList<>();
+        if (station.getDistrict() != null && !station.getDistrict().isBlank()) {
+            List<RoadStation> siblings = stationMapper.selectList(
+                    new LambdaQueryWrapper<RoadStation>()
+                            .eq(RoadStation::getStatus, 1)
+                            .eq(RoadStation::getDistrict, station.getDistrict())
+                            .ne(RoadStation::getId, station.getId()));
+            for (RoadStation sib : siblings) {
+                TrafficRecord latest = recordMapper.selectOne(
+                        new LambdaQueryWrapper<TrafficRecord>()
+                                .eq(TrafficRecord::getStationId, sib.getId())
+                                .orderByDesc(TrafficRecord::getRecordTime)
+                                .last("LIMIT 1"));
+                if (latest != null && latest.getFlowCount() != null) {
+                    neighborFlows.add(latest.getFlowCount().doubleValue());
+                }
+            }
+        }
+
+        PythonPredictClient.CompareResult res = predictClient.predictCompare(
+                station.getId(), req.horizonSteps(), histPayload, neighborFlows);
+        PythonPredictClient.ModelOutput mlp = res.mlpNn();
+        PythonPredictClient.ModelOutput ewma = res.ewma();
+
+        JwtAuthFilter.LoginUser user = (JwtAuthFilter.LoginUser) auth.getPrincipal();
+        PredictionTask task = new PredictionTask();
+        task.setStationId(station.getId());
+        task.setUserId(user.userId());
+        task.setModelName(res.fallback() ? "MLP_NN_FALLBACK" : "MLP_NN");
+        task.setHorizonSteps(req.horizonSteps());
+        task.setPredictedSeries(objectMapper.writeValueAsString(mlp.predictedSeries()));
+        task.setMae(BigDecimal.valueOf(mlp.mae()));
+        task.setRmse(BigDecimal.valueOf(mlp.rmse()));
+        task.setMape(BigDecimal.valueOf(mlp.mape()));
+        taskMapper.insert(task);
+
+        int peakFlow = mlp.predictedSeries().stream()
+                .mapToInt(p -> ((Number) p.get("flow")).intValue())
+                .max().orElse(0);
+        String peakTime = mlp.predictedSeries().stream()
+                .filter(p -> ((Number) p.get("flow")).intValue() == peakFlow)
+                .map(p -> String.valueOf(p.get("time")))
+                .findFirst().orElse("");
+
+        int threshold = station.getFlowThreshold() != null ? station.getFlowThreshold() : 1200;
+        boolean alertTriggered = peakFlow > threshold;
+        Long alertId = null;
+        boolean duplicateDetected = false;
+        Long existingAlertId = null;
+        String existingAlertTime = null;
+        if (alertTriggered && Boolean.TRUE.equals(req.autoAlert())) {
+            String msg = String.format("%s 双模型对比预测 %s 流量峰值将达 %d 辆/h，超出警戒阈值 %d 辆/h。",
+                    task.getModelName(), peakTime, peakFlow, threshold);
+            AlertCheckResult check = tryCreatePredictedAlert(
+                    station, task.getId(), peakFlow, threshold, msg);
+            alertId = check.alertId();
+            duplicateDetected = check.duplicateDetected();
+            existingAlertId = check.existingAlertId();
+            existingAlertTime = check.existingAlertTime();
+        }
+
+        List<Map<String, Object>> recentHist = new ArrayList<>();
+        int startIdx = Math.max(0, rows.size() - 16);
+        DateTimeFormatter hm = DateTimeFormatter.ofPattern("HH:mm");
+        for (int i = startIdx; i < rows.size(); i++) {
+            Map<String, Object> point = new LinkedHashMap<>();
+            point.put("time", rows.get(i).getRecordTime().format(hm));
+            point.put("flow", rows.get(i).getFlowCount());
+            recentHist.add(point);
+        }
+
+        Map<String, Object> mlpMap = new LinkedHashMap<>();
+        mlpMap.put("predictedSeries", mlp.predictedSeries());
+        mlpMap.put("metrics", Map.of("mae", mlp.mae(), "rmse", mlp.rmse(), "mape", mlp.mape()));
+
+        Map<String, Object> ewmaMap = new LinkedHashMap<>();
+        ewmaMap.put("predictedSeries", ewma.predictedSeries());
+        ewmaMap.put("metrics", Map.of("mae", ewma.mae(), "rmse", ewma.rmse(), "mape", ewma.mape()));
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("taskId", task.getId());
+        data.put("stationId", station.getId());
+        data.put("stationName", station.getStationName());
+        data.put("modelName", task.getModelName());
+        data.put("threshold", threshold);
+        data.put("recentHistory", recentHist);
+        data.put("mlpNn", mlpMap);
+        data.put("ewma", ewmaMap);
+        data.put("peakFlow", peakFlow);
+        data.put("peakTime", peakTime);
+        data.put("alertTriggered", alertTriggered);
+        data.put("alertId", alertId);
+        data.put("duplicateDetected", duplicateDetected);
+        data.put("existingAlertId", existingAlertId);
+        data.put("existingAlertTime", existingAlertTime);
+        data.put("fallback", res.fallback());
+        return ApiResponse.ok(data);
+    }
+
+    /**
+     * 重复工单检测：若同一卡口已存在“待处理(status=0)”的前瞻预警，不静默合并也不直接建单，
+     * 而是返回 duplicateDetected=true 交由前端弹窗请用户确认是否仍要继续创建新工单。
+     */
+    private AlertCheckResult tryCreatePredictedAlert(
+            RoadStation station, Long predictionId, int peakFlow, int threshold, String message) {
+        CongestionAlert existing = alertMapper.selectOne(
+                new LambdaQueryWrapper<CongestionAlert>()
+                        .eq(CongestionAlert::getStationId, station.getId())
+                        .eq(CongestionAlert::getAlertType, "PREDICTED")
+                        .eq(CongestionAlert::getStatus, 0)
+                        .orderByDesc(CongestionAlert::getCreatedAt)
+                        .last("LIMIT 1"));
+        if (existing != null) {
+            String createdStr = existing.getCreatedAt() != null ? existing.getCreatedAt().toString() : "";
+            return new AlertCheckResult(null, true, existing.getId(), createdStr);
+        }
+        int severity = peakFlow > threshold * 1.2 ? 2 : 1;
+        CongestionAlert alert = new CongestionAlert();
+        alert.setStationId(station.getId());
+        alert.setPredictionId(predictionId);
+        alert.setAlertType("PREDICTED");
+        alert.setSeverity(severity);
+        alert.setMessage(message);
+        alert.setStatus(0);
+        alertMapper.insert(alert);
+        return new AlertCheckResult(alert.getId(), false, null, null);
+    }
+
+    private record AlertCheckResult(Long alertId, boolean duplicateDetected, Long existingAlertId, String existingAlertTime) {}
+
+    @GetMapping("/history")
+    public ApiResponse<List<PredictionTask>> history(@RequestParam(required = false) Long stationId) {
+        LambdaQueryWrapper<PredictionTask> qw = new LambdaQueryWrapper<>();
+        if (stationId != null) qw.eq(PredictionTask::getStationId, stationId);
+        qw.orderByDesc(PredictionTask::getCreatedAt).last("LIMIT 20");
+        return ApiResponse.ok(taskMapper.selectList(qw));
+    }
+
+    public record RunPredictReq(
+            @NotNull Long stationId,
+            String modelName,
+            @Min(1) @Max(24) int horizonSteps,
+            Boolean autoAlert
+    ) {}
+
+    public record ComparePredictReq(
+            @NotNull Long stationId,
+            @Min(1) @Max(24) int horizonSteps,
+            Boolean autoAlert
+    ) {}
+}

@@ -1,0 +1,20 @@
+# Java / Maven
+backend/target/
+*.class
+*.log
+.idea/
+*.iml
+
+# Python
+predict-service/.venv/
+__pycache__/
+*.pyc
+
+# Node / Vue
+frontend/node_modules/
+frontend/dist/
+
+# Environment & Secrets (绝不提交 API Key 和数据库密码)
+.env
+.env.local
+application-local.yml

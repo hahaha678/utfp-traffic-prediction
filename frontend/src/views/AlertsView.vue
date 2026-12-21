@@ -1,0 +1,366 @@
+<template>
+  <el-row :gutter="16">
+    <el-col :xs="24" :lg="10">
+      <el-card shadow="never">
+        <template #header>
+          <div class="between">
+            <strong>拥堵预警工单列表</strong>
+            <el-radio-group v-model="statusFilter" size="small" @change="loadAlerts">
+              <el-radio-button :value="null">全部</el-radio-button>
+              <el-radio-button :value="0">待处理</el-radio-button>
+              <el-radio-button :value="1">已处理</el-radio-button>
+            </el-radio-group>
+          </div>
+        </template>
+        <div v-if="alerts.length" class="alert-list">
+          <div
+            v-for="a in alerts"
+            :key="a.id"
+            :class="['alert-card', selected?.id === a.id ? 'active' : '']"
+            @click="selectAlert(a)"
+          >
+            <div class="between">
+              <div class="card-title">
+                <strong>{{ a.stationName }}</strong>
+                <span v-if="a.district" class="district-badge">{{ a.district }}</span>
+              </div>
+              <el-tag size="small" :type="a.status === 0 ? 'danger' : 'success'">
+                {{ a.status === 0 ? '待处理' : '已处理' }}
+              </el-tag>
+            </div>
+            <p class="msg">{{ a.message }}</p>
+            <div class="sub between">
+              <span>{{ a.alertType === 'PREDICTED' ? '预测前瞻预警' : '实时拥堵预警' }} · {{ formatTime(a.createdAt) }}</span>
+              <span v-if="a.status === 1 && a.handlerName" class="handler-mini">
+                处置：{{ a.handlerName }}
+              </span>
+            </div>
+          </div>
+        </div>
+        <el-empty v-else description="当前筛选条件下暂无预警工单" />
+      </el-card>
+    </el-col>
+
+    <el-col :xs="24" :lg="14">
+      <el-card shadow="never" v-if="selected">
+        <template #header>
+          <div class="between">
+            <div class="card-title">
+              <strong>{{ selected.stationName }} — DeepSeek AI 调度副驾驶</strong>
+              <el-tag v-if="selected.severity != null" size="small" :type="severityType(selected.severity)" effect="plain">
+                {{ severityLabel(selected.severity) }}
+              </el-tag>
+            </div>
+            <el-tag v-if="aiMode" size="small" :type="aiMode === 'deepseek' ? 'primary' : 'warning'">
+              {{ aiMode === 'deepseek' ? 'DeepSeek 在线流式生成' : '本地规则引擎降级兜底' }}
+            </el-tag>
+          </div>
+        </template>
+
+        <el-alert :title="selected.message" type="warning" :closable="false" style="margin-bottom: 12px" />
+
+        <div v-if="selected.status === 1" class="handled-info">
+          <div class="info-item">
+            <span class="info-label">处置人</span>
+            <strong>{{ selected.handlerName || `用户 #${selected.handlerId || '-'}` }}</strong>
+          </div>
+          <div class="info-item">
+            <span class="info-label">处置时间</span>
+            <strong>{{ formatTime(selected.handledAt) }}</strong>
+          </div>
+          <div class="info-item">
+            <span class="info-label">工单状态</span>
+            <el-tag size="small" type="success">已完结</el-tag>
+          </div>
+        </div>
+
+        <div class="ai-actions">
+          <el-button v-if="!streaming" type="primary" @click="generateAdvice">
+            {{ aiText ? '重新生成' : '生成疏导预案' }}
+          </el-button>
+          <el-button v-else type="danger" plain @click="stopStreaming">
+            停止生成
+          </el-button>
+          <el-button :disabled="!aiText || streaming" @click="handleNote = aiText">
+            一键采纳填入处置单
+          </el-button>
+          <span v-if="streaming" class="streaming-hint">正在流式输出疏导建议…</span>
+        </div>
+
+        <div class="ai-box">{{ aiText || '点击上方按钮流式生成拥堵成因分析与信号灯/警力疏导预案…' }}</div>
+
+        <el-form label-position="top" style="margin-top: 14px">
+          <el-form-item label="人工审核与最终处置记录">
+            <el-input
+              v-model="handleNote"
+              type="textarea"
+              :rows="3"
+              :readonly="selected.status === 1"
+              placeholder="请输入最终调度处置措施..."
+            />
+          </el-form-item>
+          <el-button
+            type="success"
+            :disabled="selected.status === 1"
+            :loading="submitting"
+            @click="submitHandle"
+          >
+            {{ selected.status === 1 ? '工单已完结' : '提交处置并完结工单' }}
+          </el-button>
+        </el-form>
+      </el-card>
+      <el-card shadow="never" v-else>
+        <el-empty description="请选择左侧预警工单查看详情与 AI 疏导建议" />
+      </el-card>
+    </el-col>
+  </el-row>
+</template>
+
+<script setup>
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import http from '../api/http'
+
+const route = useRoute()
+
+const alerts = ref([])
+const statusFilter = ref(null)
+const selected = ref(null)
+const aiText = ref('')
+const aiMode = ref('')
+const handleNote = ref('')
+const streaming = ref(false)
+const submitting = ref(false)
+
+let abortController = null
+
+function formatTime(val) {
+  if (!val) return '-'
+  return String(val).replace('T', ' ').slice(0, 19)
+}
+
+function severityLabel(severity) {
+  const n = Number(severity)
+  if (n === 2) return '严重'
+  if (n === 1) return '一般'
+  return String(severity ?? '一般')
+}
+
+function severityType(severity) {
+  const n = Number(severity)
+  if (n === 2) return 'danger'
+  if (n === 1) return 'warning'
+  return 'info'
+}
+
+function abortCurrentStream() {
+  if (abortController) {
+    abortController.abort()
+    abortController = null
+  }
+  streaming.value = false
+}
+
+function stopStreaming() {
+  abortCurrentStream()
+  ElMessage.info('已停止生成')
+}
+
+function pickInitialAlert(list) {
+  if (!list.length) return null
+  const queryStationId = route.query.stationId ? Number(route.query.stationId) : null
+  if (queryStationId) {
+    const pendingMatch = list.find((a) => Number(a.stationId) === queryStationId && a.status === 0)
+    if (pendingMatch) return pendingMatch
+    const anyMatch = list.find((a) => Number(a.stationId) === queryStationId)
+    if (anyMatch) return anyMatch
+  }
+  if (selected.value) {
+    const existing = list.find((a) => a.id === selected.value.id)
+    if (existing) return existing
+  }
+  return list[0]
+}
+
+async function loadAlerts() {
+  const qs = statusFilter.value === null ? '' : `?status=${statusFilter.value}`
+  const data = await http.get(`/alerts${qs}`)
+  alerts.value = Array.isArray(data) ? data : []
+  const target = pickInitialAlert(alerts.value)
+  if (target) {
+    if (!selected.value || selected.value.id !== target.id) {
+      selectAlert(target)
+    } else {
+      selected.value = target
+    }
+  } else {
+    abortCurrentStream()
+    selected.value = null
+  }
+}
+
+function selectAlert(a) {
+  if (selected.value?.id !== a.id) {
+    abortCurrentStream()
+  }
+  selected.value = a
+  aiText.value = a.aiAdvice || ''
+  handleNote.value = a.handleNote || ''
+  aiMode.value = ''
+}
+
+async function generateAdvice() {
+  if (!selected.value) return
+  abortCurrentStream()
+
+  const controller = new AbortController()
+  abortController = controller
+  const targetAlert = selected.value
+
+  streaming.value = true
+  aiText.value = ''
+  aiMode.value = ''
+  let completed = false
+
+  try {
+    const token = localStorage.getItem('utfp_token')
+    const resp = await fetch(`/api/v1/alerts/${targetAlert.id}/ai-advice`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal
+    })
+    if (!resp.ok || !resp.body) throw new Error('SSE 连接失败')
+
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+
+    const processBlock = (block) => {
+      if (!block.trim()) return
+      let ev = 'message'
+      let dataLine = ''
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) ev = rawLine.slice(6).trim()
+        if (rawLine.startsWith('data:')) dataLine += rawLine.slice(5).trim()
+      }
+      if (!dataLine) return
+      const payload = JSON.parse(dataLine)
+      if (ev === 'meta') aiMode.value = payload.mode
+      if (ev === 'chunk') aiText.value += payload.content
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() || ''
+      for (const block of blocks) {
+        processBlock(block)
+      }
+    }
+    if (buffer.trim()) {
+      processBlock(buffer)
+    }
+    completed = true
+    targetAlert.aiAdvice = aiText.value
+    ElMessage.success('AI 疏导预案生成完成')
+  } catch (e) {
+    if (e?.name === 'AbortError') {
+      return
+    }
+    ElMessage.error(e.message || '生成预案失败')
+  } finally {
+    if (abortController === controller) {
+      abortController = null
+      streaming.value = false
+    } else if (!completed) {
+      // switched to another ticket
+    }
+  }
+}
+
+async function submitHandle() {
+  if (!selected.value) return
+  if (!handleNote.value.trim()) {
+    ElMessage.warning('请填写处置记录')
+    return
+  }
+  submitting.value = true
+  try {
+    await http.put(`/alerts/${selected.value.id}/handle`, { handleNote: handleNote.value })
+    ElMessage.success('工单已处置完结')
+    await loadAlerts()
+  } finally {
+    submitting.value = false
+  }
+}
+
+watch(
+  () => route.query.stationId,
+  (val) => {
+    if (!val || !alerts.value.length) return
+    const stationId = Number(val)
+    const match =
+      alerts.value.find((a) => Number(a.stationId) === stationId && a.status === 0) ||
+      alerts.value.find((a) => Number(a.stationId) === stationId)
+    if (match) selectAlert(match)
+  }
+)
+
+onMounted(loadAlerts)
+onUnmounted(() => {
+  abortCurrentStream()
+})
+</script>
+
+<style scoped>
+.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.card-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.district-badge {
+  font-size: 11px;
+  color: #475569;
+  background: #f1f5f9;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.alert-list { display: flex; flex-direction: column; gap: 10px; max-height: 620px; overflow-y: auto; }
+.alert-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.alert-card:hover { border-color: #93c5fd; }
+.alert-card.active { border-color: #2563eb; background: #eff6ff; }
+.msg { margin: 6px 0; font-size: 13px; color: #334155; }
+.sub { font-size: 12px; color: #64748b; }
+.handler-mini { color: #059669; font-weight: 500; }
+.handled-info {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.info-item { display: flex; align-items: center; gap: 8px; }
+.info-label { color: #64748b; }
+.ai-actions { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.streaming-hint { font-size: 12px; color: #2563eb; }
+.ai-box {
+  min-height: 150px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+  white-space: pre-line;
+  font-size: 13px;
+  line-height: 1.7;
+}
+</style>
