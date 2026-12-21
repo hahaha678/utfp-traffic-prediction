@@ -1,6 +1,6 @@
 # 基于 Web 的城市交通流量监测与短时预测系统 (UTFP v1.2.0)
 
-前后端分离 + **Spring AI 1.0（DeepSeek + `@Tool` 业务查库 + 多轮追问）** + **Redis/Caffeine 两级缓存与分布式锁** + **Resilience4j 熔断限流** + **WebSocket (STOMP) / Redis Stream 实时预警推送** 的企业级智能交通平台。
+前后端分离 + **Spring AI 1.0（DeepSeek + `@Tool` 业务查库 + 多轮追问）** + **Redis/Caffeine 两级缓存与分布式锁** + **Resilience4j 熔断限流** + **WebSocket (STOMP) / Redis Stream 实时推送** + **模拟实时采集引擎（Traffic Stream Simulator）** 的企业级智能交通平台。
 
 ## 1. 目录结构
 
@@ -24,15 +24,16 @@ utfp-project/
 │   └── src/main/java/com/utfp/traffic/
 │       ├── ai/                # TrafficAiTools (Spring AI @Tool 实时查库工具集)
 │       ├── client/            # PythonPredictClient & DeepSeekClient (Spring AI ChatClient + 熔断限流 + 降级)
-│       ├── infra/             # CacheAndLockService (Redis/Caffeine 缓存/JWT黑名单/锁) & AlertEventBus (Redis Stream + WS)
+│       ├── infra/             # CacheAndLockService (Redis/Caffeine 缓存/JWT黑名单/锁) & AlertEventBus (Redis Stream + WS，含 publishTrafficUpdated)
 │       ├── config/            # SecurityConfig + WebSocketConfig (STOMP JWT鉴权) + SpringAiConfig + OpenApiConfig
-│       ├── controller/        # Auth / Dashboard / Station / Prediction / Alert / AuditLog / SystemStatus / Report / User
+│       ├── service/           # TrafficSimulatorService (单线程定时调度、双峰动量仿真、防重预警、追踪ID精准回滚)
+│       ├── controller/        # Auth / Dashboard / Station / Prediction / Alert / AuditLog / SystemStatus / Report / User / Simulator (共 10 个控制器、37 个 REST 接口)
 │       └── security/          # JwtUtil & JwtAuthFilter (含黑名单拦截与账号状态/角色实时核验)
 └── frontend/                  # Vue 3 + Vite + Element Plus + ECharts 5 前端 (端口 5173)
     └── src/
         ├── assets/geo/jinan.json  # 济南主城区精细离线 GeoJSON 地图数据
-        ├── utils/wsClient.js      # 原生 WebSocket STOMP 实时预警订阅客户端（携带 JWT 帧鉴权）
-        └── views/                 # Login / Dashboard (含各区拥堵排名) / Predict / Alerts (含多轮AI追问与导出) / Stations (含导出) / Users / AuditLogs
+        ├── utils/wsClient.js      # 原生 WebSocket STOMP 实时推送订阅客户端（携带 JWT 帧鉴权，分发 utfp-alert-event）
+        └── views/                 # Login / Dashboard (含各区拥堵排名与模拟实时采集控制台) / Predict / Alerts (含多轮AI追问与导出) / Stations (含导出) / Users / AuditLogs
 ```
 
 ## 2. 快速启动方式
@@ -85,3 +86,18 @@ npm run dev
 打开浏览器访问 `http://localhost:5173`，使用默认账号登录体验：
 - 管理员账号：`admin` / `admin123`
 - 调度员账号：`dispatcher` / `123456`
+
+## 3. 模拟实时采集引擎（Traffic Stream Simulator）
+
+为便于演示“实时路况演进—自动触发预警—大屏无感联动刷新”的完整链路，系统内置可开关的模拟实时采集引擎（Swagger 分组：`10. 模拟实时采集引擎`，全系统共 **41 个接口**：Spring Boot 37 个 REST + 1 个 WebSocket STOMP + Python FastAPI 3 个）：
+
+- **后端核心实现**：
+  - `TrafficSimulatorService`：基于单线程 `ScheduledExecutorService` 驱动（默认不自启，上限 `maxTicks=200` 轮自动停止）；每轮按 **+15 分钟逻辑时钟**为全网启用卡口执行双峰动量平滑流量/车速/占有率仿真，复用 `StationController.evaluateCongestionLevel` 判定拥堵等级，并按需生成防重复待处理 `REALTIME` 预警；内存精准追踪本次模拟产生的 `simulatedRecordIds` 与 `simulatedAlertIds`，支持一键无损清理（完整保留初始种子数据与手动导入 CSV 数据）。
+  - `SimulatorController`：提供 5 个受全局 JWT 鉴权保护的接口（`ADMIN` 与 `DISPATCHER` 均可操作）；`start` / `stop` / `step` / `reset` 均写入 `sys_audit_log`（`START_SIMULATOR` / `STOP_SIMULATOR` / `STEP_SIMULATOR` / `RESET_SIMULATOR`）。
+  - `AlertEventBus.publishTrafficUpdated`：每轮采集或重置清理缓存后，复用 WebSocket `/topic/alerts` 广播 `TRAFFIC_UPDATED` 事件；前端大屏监听 `utfp-alert-event` 执行 **300ms 防抖原地平滑刷新**，不丢失当前选中卡口与地图缩放视角。
+- **接口清单**：
+  - `GET /api/v1/simulator/status`：查询模拟引擎运行状态、虚拟时刻、累计采集与追踪清理统计。
+  - `POST /api/v1/simulator/start`：启动定时采集（可选请求体 `{"intervalSeconds":5,"generateAlerts":true}`，间隔 2~60 秒，默认 5 秒）。
+  - `POST /api/v1/simulator/stop`：暂停/停止定时采集任务。
+  - `POST /api/v1/simulator/step`：手动单步推进 1 轮（+15 分钟，可选请求体 `{"generateAlerts":true}`）。
+  - `POST /api/v1/simulator/reset`：停止定时任务并精准回滚清理本次模拟追踪的流量记录与预警工单，清空大屏缓存并广播刷新事件。

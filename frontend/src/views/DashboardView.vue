@@ -2,7 +2,7 @@
   <div :class="['dashboard-page', isDark ? 'theme-dark' : 'theme-light']">
     <div class="toolbar">
       <div class="toolbar-title">
-        <span class="pulse-dot"></span>
+        <span :class="['pulse-dot', simStatus.running ? 'is-active' : '']"></span>
         <span>济南路网运行态势实时监测</span>
       </div>
       <div class="toolbar-actions">
@@ -19,9 +19,89 @@
             熔断器：{{ mwStatus.circuitBreakers?.pythonPredict || 'CLOSED' }}
           </el-tag>
         </div>
-        <el-button size="small" @click="toggleTheme">
+        <el-button size="small" class="theme-toggle-btn" @click="toggleTheme">
           {{ isDark ? '☀ 切换浅色办公' : '🌙 切换深色大屏' }}
         </el-button>
+      </div>
+    </div>
+
+    <div class="sim-bar">
+      <div class="sim-bar-left">
+        <el-tooltip :content="simStatusTooltip" placement="bottom">
+          <span :class="['sim-status-pill', simStatus.running ? 'is-running' : 'is-stopped']">
+            <i :class="['sim-status-dot', simStatus.running ? 'breathing' : '']"></i>
+            <span v-if="simStatus.running">
+              实时采集中 · 虚拟时刻 {{ virtualTimeHm }} · 第 {{ simStatus.ticksExecuted }} 轮
+            </span>
+            <span v-else>静态快照模式</span>
+          </span>
+        </el-tooltip>
+        <span v-if="canResetSim" class="sim-tracked-meta">
+          模拟累计：<b>{{ simStatus.trackedSimulatedRecords }}</b> 条记录 /
+          <b>{{ simStatus.trackedSimulatedAlerts }}</b> 条预警
+        </span>
+      </div>
+
+      <div class="sim-bar-controls">
+        <div class="sim-control-item">
+          <span class="sim-control-label">采集间隔</span>
+          <el-select
+            v-model="simInterval"
+            size="small"
+            class="sim-interval-select"
+            :disabled="simToggleLoading || simResetLoading"
+            @change="onIntervalChange"
+          >
+            <el-option
+              v-for="opt in intervalOptions"
+              :key="opt.value"
+              :label="opt.label"
+              :value="opt.value"
+            />
+          </el-select>
+        </div>
+
+        <label class="sim-control-item sim-switch-item">
+          <span class="sim-control-label">超阈触发预警</span>
+          <el-switch
+            v-model="simGenerateAlerts"
+            size="small"
+            :disabled="simToggleLoading || simResetLoading"
+            @change="onGenerateAlertsChange"
+          />
+        </label>
+
+        <div class="sim-btn-group">
+          <el-button
+            size="small"
+            :type="simStatus.running ? 'warning' : 'primary'"
+            :loading="simToggleLoading"
+            :disabled="simStepLoading || simResetLoading"
+            @click="toggleSimulator"
+          >
+            {{ simStatus.running ? '暂停实时采集' : '启动实时采集' }}
+          </el-button>
+          <el-button
+            size="small"
+            class="sim-step-btn"
+            :loading="simStepLoading"
+            :disabled="simToggleLoading || simResetLoading"
+            @click="stepSimulator"
+          >
+            步进 +15min
+          </el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            class="sim-reset-btn"
+            :loading="simResetLoading"
+            :disabled="!canResetSim || simToggleLoading || simStepLoading"
+            @click="resetSimulator"
+          >
+            清理模拟数据
+          </el-button>
+        </div>
       </div>
     </div>
 
@@ -110,8 +190,9 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import * as echarts from 'echarts'
 import jinanGeo from '../assets/geo/jinan.json'
 import http from '../api/http'
@@ -119,6 +200,7 @@ import http from '../api/http'
 echarts.registerMap('jinan', jinanGeo)
 
 const THEME_KEY = 'utfp_dashboard_theme'
+const WS_REFRESH_DEBOUNCE_MS = 300
 const router = useRouter()
 
 const isDark = ref(localStorage.getItem(THEME_KEY) === 'dark')
@@ -134,6 +216,34 @@ const rankRef = ref(null)
 let mapChart = null
 let lineChart = null
 let rankChart = null
+let mapInitialized = false
+let lineInitialized = false
+let rankInitialized = false
+
+const simStatus = ref({
+  running: false,
+  intervalSeconds: 5,
+  generateAlerts: true,
+  ticksExecuted: 0,
+  maxTicks: 200,
+  totalRecordsInserted: 0,
+  totalAlertsCreated: 0,
+  trackedSimulatedRecords: 0,
+  trackedSimulatedAlerts: 0,
+  lastVirtualTime: null,
+  lastTickAt: null
+})
+const simInterval = ref(5)
+const simGenerateAlerts = ref(true)
+const simToggleLoading = ref(false)
+const simStepLoading = ref(false)
+const simResetLoading = ref(false)
+
+let refreshTimer = null
+let isRefreshing = false
+let pendingRefresh = false
+let isUnmounted = false
+let historyReqSeq = 0
 
 const levelText = (l) => (l === 2 ? '拥堵' : l === 1 ? '缓行' : '畅通')
 const levelType = (l) => (l === 2 ? 'danger' : l === 1 ? 'warning' : 'success')
@@ -145,13 +255,180 @@ const loadRatioColor = (ratio) => {
   return '#22c55e'
 }
 
+function formatVirtualHm(val) {
+  if (!val) return '--:--'
+  const str = String(val).replace('T', ' ')
+  const match = str.match(/\b(\d{2}:\d{2})(?::\d{2})?/)
+  if (match) return match[1]
+  return str.length >= 16 ? str.slice(11, 16) : '--:--'
+}
+
+const virtualTimeHm = computed(() => formatVirtualHm(simStatus.value.lastVirtualTime))
+
+const canResetSim = computed(
+  () =>
+    (Number(simStatus.value.trackedSimulatedRecords) || 0) > 0 ||
+    (Number(simStatus.value.trackedSimulatedAlerts) || 0) > 0
+)
+
+const intervalOptions = computed(() => {
+  const presets = [3, 5, 10]
+  const current = Number(simInterval.value)
+  if (Number.isFinite(current) && current >= 2 && current <= 60 && !presets.includes(current)) {
+    presets.push(current)
+    presets.sort((a, b) => a - b)
+  }
+  return presets.map((sec) => ({ label: `${sec} 秒`, value: sec }))
+})
+
+const simStatusTooltip = computed(() => {
+  const s = simStatus.value
+  const vTime = s.lastVirtualTime ? String(s.lastVirtualTime).replace('T', ' ').slice(0, 19) : '未推进'
+  if (s.running) {
+    return `实时采集引擎运行中（每 ${s.intervalSeconds} 秒推进 +15min，已执行 ${s.ticksExecuted}/${s.maxTicks} 轮，最新虚拟时刻 ${vTime}）`
+  }
+  return `当前为静态快照模式（最新虚拟时刻 ${vTime}，已追踪模拟记录 ${s.trackedSimulatedRecords || 0} 条、模拟预警 ${s.trackedSimulatedAlerts || 0} 条）`
+})
+
+function applySimStatus(data, syncControls = false) {
+  if (!data || typeof data !== 'object') return
+  simStatus.value = {
+    ...simStatus.value,
+    ...data
+  }
+  if (syncControls || data.running) {
+    const nextInterval = Number(data.intervalSeconds)
+    if (Number.isFinite(nextInterval) && nextInterval >= 2 && nextInterval <= 60) {
+      simInterval.value = nextInterval
+    }
+    if (typeof data.generateAlerts === 'boolean') {
+      simGenerateAlerts.value = data.generateAlerts
+    }
+  }
+}
+
+async function toggleSimulator() {
+  simToggleLoading.value = true
+  try {
+    if (simStatus.value.running) {
+      const data = await http.post('/simulator/stop')
+      applySimStatus(data, false)
+      ElMessage.info('已暂停实时模拟采集')
+    } else {
+      const data = await http.post('/simulator/start', {
+        intervalSeconds: simInterval.value,
+        generateAlerts: simGenerateAlerts.value
+      })
+      applySimStatus(data, true)
+      ElMessage.success(`已启动实时模拟采集（每 ${simStatus.value.intervalSeconds} 秒推进 +15min）`)
+    }
+  } catch {
+    // http 拦截器已弹出错误提示
+  } finally {
+    simToggleLoading.value = false
+  }
+}
+
+async function onIntervalChange(val) {
+  if (!simStatus.value.running) return
+  const prev = simStatus.value.intervalSeconds
+  simToggleLoading.value = true
+  try {
+    const data = await http.post('/simulator/start', {
+      intervalSeconds: val,
+      generateAlerts: simGenerateAlerts.value
+    })
+    applySimStatus(data, true)
+    ElMessage.success(`采集间隔已实时生效：每 ${simStatus.value.intervalSeconds} 秒`)
+  } catch {
+    simInterval.value = prev
+  } finally {
+    simToggleLoading.value = false
+  }
+}
+
+async function onGenerateAlertsChange(val) {
+  if (!simStatus.value.running) return
+  const prev = simStatus.value.generateAlerts
+  simToggleLoading.value = true
+  try {
+    const data = await http.post('/simulator/start', {
+      intervalSeconds: simInterval.value,
+      generateAlerts: val
+    })
+    applySimStatus(data, true)
+    ElMessage.success(val ? '已开启超阈自动触发预警' : '已关闭超阈自动触发预警')
+  } catch {
+    simGenerateAlerts.value = prev
+  } finally {
+    simToggleLoading.value = false
+  }
+}
+
+async function stepSimulator() {
+  simStepLoading.value = true
+  try {
+    const res = await http.post('/simulator/step', {
+      generateAlerts: simGenerateAlerts.value
+    })
+    if (res?.status) {
+      applySimStatus(res.status, false)
+    }
+    const hm = formatVirtualHm(res?.virtualTime || simStatus.value.lastVirtualTime)
+    const recCount = Number(res?.recordsInserted) || 0
+    const alertCount = Number(res?.alertsCreated) || 0
+    const alertPart = alertCount > 0 ? `，触发 ${alertCount} 条预警` : ''
+    ElMessage.success(`单步推进至 ${hm}：新增 ${recCount} 条监测数据${alertPart}`)
+    scheduleSilentRefresh()
+  } catch {
+    // http 拦截器已弹出错误提示
+  } finally {
+    simStepLoading.value = false
+  }
+}
+
+async function resetSimulator() {
+  if (!canResetSim.value) return
+  const rec = Number(simStatus.value.trackedSimulatedRecords) || 0
+  const alerts = Number(simStatus.value.trackedSimulatedAlerts) || 0
+  try {
+    await ElMessageBox.confirm(
+      `确认清理模拟产生的 ${rec} 条流量记录与 ${alerts} 条拥堵预警吗？清理后大屏将恢复到初始快照状态。`,
+      '清理模拟数据',
+      {
+        confirmButtonText: '确认清理',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    )
+  } catch {
+    return
+  }
+
+  simResetLoading.value = true
+  try {
+    const res = await http.post('/simulator/reset')
+    if (res?.status) {
+      applySimStatus(res.status, false)
+    }
+    const deletedRecords = Number(res?.deletedRecords) || 0
+    const deletedAlerts = Number(res?.deletedAlerts) || 0
+    ElMessage.success(`清理完成：已移除 ${deletedRecords} 条模拟记录、${deletedAlerts} 条模拟预警`)
+    scheduleSilentRefresh()
+  } catch {
+    // http 拦截器已弹出错误提示
+  } finally {
+    simResetLoading.value = false
+  }
+}
+
 function toggleTheme() {
   isDark.value = !isDark.value
   localStorage.setItem(THEME_KEY, isDark.value ? 'dark' : 'light')
-  renderMap()
-  renderDistrictRanking()
+  renderMap(true)
+  renderDistrictRanking(true)
   if (selected.value) {
-    renderLineChart(selected.value, selectedHistory.value)
+    renderLineChart(selected.value, selectedHistory.value, true)
   }
 }
 
@@ -171,27 +448,90 @@ function handleResize() {
   rankChart?.resize()
 }
 
+function scheduleSilentRefresh() {
+  if (isUnmounted) return
+  if (refreshTimer) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    refreshDashboardSilently()
+  }, WS_REFRESH_DEBOUNCE_MS)
+}
+
+function handleWsAlertEvent() {
+  scheduleSilentRefresh()
+}
+
+async function refreshDashboardSilently() {
+  if (isUnmounted) return
+  if (isRefreshing) {
+    pendingRefresh = true
+    return
+  }
+  isRefreshing = true
+  try {
+    const [s, ms, dr, sim] = await Promise.all([
+      http.get('/dashboard/summary').catch(() => null),
+      http.get('/dashboard/map-stations').catch(() => null),
+      http.get('/dashboard/district-ranking').catch(() => null),
+      http.get('/simulator/status').catch(() => null)
+    ])
+    if (isUnmounted) return
+
+    if (s && typeof s === 'object') summary.value = s
+    if (Array.isArray(ms)) stations.value = ms
+    if (Array.isArray(dr)) districtRanking.value = dr
+    if (sim) applySimStatus(sim, false)
+
+    renderMap(false)
+    renderDistrictRanking(false)
+
+    if (stations.value.length) {
+      const currentId = selected.value?.id
+      const matched =
+        currentId != null ? stations.value.find((item) => item.id === currentId) : null
+      const target = matched || stations.value[0]
+      if (target) {
+        await selectStation(target, { silent: true })
+      }
+    }
+  } finally {
+    isRefreshing = false
+    if (pendingRefresh && !isUnmounted) {
+      pendingRefresh = false
+      refreshDashboardSilently()
+    }
+  }
+}
+
 async function loadAll() {
-  const [s, ms, dr, mw] = await Promise.all([
+  const [s, ms, dr, mw, sim] = await Promise.all([
     http.get('/dashboard/summary'),
     http.get('/dashboard/map-stations'),
     http.get('/dashboard/district-ranking').catch(() => []),
-    http.get('/system/middleware-status').catch(() => null)
+    http.get('/system/middleware-status').catch(() => null),
+    http.get('/simulator/status').catch(() => null)
   ])
-  summary.value = s
-  stations.value = ms
+  if (isUnmounted) return
+  summary.value = s || {}
+  stations.value = Array.isArray(ms) ? ms : []
   districtRanking.value = Array.isArray(dr) ? dr : []
   mwStatus.value = mw
-  renderMap()
-  renderDistrictRanking()
+  if (sim) applySimStatus(sim, true)
+  renderMap(true)
+  renderDistrictRanking(true)
   if (stations.value.length) {
     await selectStation(stations.value[0])
   }
 }
 
-function renderMap() {
+function renderMap(fullRedraw = false) {
   if (!mapRef.value) return
-  if (!mapChart) mapChart = echarts.init(mapRef.value)
+  if (!mapChart) {
+    mapChart = echarts.init(mapRef.value)
+    mapChart.on('click', (params) => {
+      if (params.data?.station) selectStation(params.data.station)
+    })
+  }
   const dark = isDark.value
   const pts = stations.value.map((s) => ({
     name: s.stationName,
@@ -199,6 +539,21 @@ function renderMap() {
     station: s,
     itemStyle: { color: levelColor(s.congestionLevel) }
   }))
+
+  if (mapInitialized && !fullRedraw) {
+    mapChart.setOption(
+      {
+        series: [
+          {
+            name: '监测卡口',
+            data: pts
+          }
+        ]
+      },
+      false
+    )
+    return
+  }
 
   mapChart.setOption(
     {
@@ -253,11 +608,7 @@ function renderMap() {
     },
     true
   )
-
-  mapChart.off('click')
-  mapChart.on('click', (params) => {
-    if (params.data?.station) selectStation(params.data.station)
-  })
+  mapInitialized = true
 }
 
 function pickMostCongestedStation(district) {
@@ -277,14 +628,49 @@ function pickMostCongestedStation(district) {
   })[0]
 }
 
-function renderDistrictRanking() {
+function renderDistrictRanking(fullRedraw = false) {
   if (!rankRef.value) return
-  if (!rankChart) rankChart = echarts.init(rankRef.value)
+  if (!rankChart) {
+    rankChart = echarts.init(rankRef.value)
+    rankChart.on('click', (params) => {
+      const district = params.data?.districtItem?.district || params.name
+      if (!district) return
+      const bestStation = pickMostCongestedStation(district)
+      if (bestStation) {
+        selectStation(bestStation)
+      }
+    })
+  }
   const dark = isDark.value
   const textColor = dark ? '#cbd5e1' : '#475569'
   const splitLineColor = dark ? 'rgba(148, 163, 184, 0.16)' : '#e2e8f0'
   const axisLineColor = dark ? '#334155' : '#cbd5e1'
   const rows = districtRanking.value || []
+  const yData = rows.map((r) => r.district)
+  const barData = rows.map((r) => ({
+    value: Number(r.loadRatio) || 0,
+    districtItem: r,
+    itemStyle: {
+      color: loadRatioColor(r.loadRatio),
+      borderRadius: [0, 4, 4, 0]
+    }
+  }))
+
+  if (rankInitialized && !fullRedraw) {
+    rankChart.setOption(
+      {
+        yAxis: { data: yData },
+        series: [
+          {
+            name: '平均负载率',
+            data: barData
+          }
+        ]
+      },
+      false
+    )
+    return
+  }
 
   rankChart.setOption(
     {
@@ -322,7 +708,7 @@ function renderDistrictRanking() {
       yAxis: {
         type: 'category',
         inverse: true,
-        data: rows.map((r) => r.district),
+        data: yData,
         axisLabel: { color: dark ? '#e2e8f0' : '#1e293b', fontSize: 12, fontWeight: 500 },
         axisLine: { lineStyle: { color: axisLineColor } },
         axisTick: { show: false }
@@ -333,14 +719,7 @@ function renderDistrictRanking() {
           type: 'bar',
           barMaxWidth: 22,
           cursor: 'pointer',
-          data: rows.map((r) => ({
-            value: Number(r.loadRatio) || 0,
-            districtItem: r,
-            itemStyle: {
-              color: loadRatioColor(r.loadRatio),
-              borderRadius: [0, 4, 4, 0]
-            }
-          })),
+          data: barData,
           label: {
             show: true,
             position: 'right',
@@ -354,29 +733,56 @@ function renderDistrictRanking() {
     },
     true
   )
-
-  rankChart.off('click')
-  rankChart.on('click', (params) => {
-    const district = params.data?.districtItem?.district || params.name
-    if (!district) return
-    const bestStation = pickMostCongestedStation(district)
-    if (bestStation) {
-      selectStation(bestStation)
-    }
-  })
+  rankInitialized = true
 }
 
-async function selectStation(st) {
+async function selectStation(st, { silent = false } = {}) {
+  if (!st) return
   selected.value = st
-  const history = await http.get(`/stations/${st.id}/history?limit=96`)
-  selectedHistory.value = Array.isArray(history) ? history : []
-  renderLineChart(st, selectedHistory.value)
+  const reqSeq = ++historyReqSeq
+  try {
+    const history = await http.get(`/stations/${st.id}/history?limit=96`)
+    if (isUnmounted || reqSeq !== historyReqSeq) return
+    selectedHistory.value = Array.isArray(history) ? history : []
+    renderLineChart(selected.value, selectedHistory.value, false)
+  } catch {
+    if (!silent) {
+      // http 拦截器已提示错误
+    }
+  }
 }
 
-function renderLineChart(st, history) {
-  if (!lineRef.value) return
+function renderLineChart(st, history, fullRedraw = false) {
+  if (!lineRef.value || !st) return
   if (!lineChart) lineChart = echarts.init(lineRef.value)
   const dark = isDark.value
+  const xData = history.map((r) => String(r.recordTime).slice(11, 16))
+  const flowData = history.map((r) => r.flowCount)
+  const speedData = history.map((r) => r.avgSpeed)
+
+  if (lineInitialized && !fullRedraw) {
+    lineChart.setOption(
+      {
+        xAxis: { data: xData },
+        series: [
+          {
+            name: '车流量',
+            data: flowData,
+            markLine: {
+              data: [{ yAxis: st.flowThreshold, name: '警戒阈值' }]
+            }
+          },
+          {
+            name: '平均车速',
+            data: speedData
+          }
+        ]
+      },
+      false
+    )
+    return
+  }
+
   const textColor = dark ? '#cbd5e1' : '#475569'
   const splitLineColor = dark ? 'rgba(148, 163, 184, 0.16)' : '#e2e8f0'
   const axisLineColor = dark ? '#334155' : '#cbd5e1'
@@ -398,7 +804,7 @@ function renderLineChart(st, history) {
       grid: { left: 52, right: 56, top: 42, bottom: 30 },
       xAxis: {
         type: 'category',
-        data: history.map((r) => String(r.recordTime).slice(11, 16)),
+        data: xData,
         axisLabel: { color: textColor, fontSize: 11 },
         axisLine: { lineStyle: { color: axisLineColor } }
       },
@@ -424,7 +830,7 @@ function renderLineChart(st, history) {
           type: 'line',
           yAxisIndex: 0,
           smooth: true,
-          data: history.map((r) => r.flowCount),
+          data: flowData,
           lineStyle: { width: 2.2, color: dark ? '#38bdf8' : '#2563eb' },
           itemStyle: { color: dark ? '#38bdf8' : '#2563eb' },
           areaStyle: {
@@ -442,7 +848,7 @@ function renderLineChart(st, history) {
           type: 'line',
           yAxisIndex: 1,
           smooth: true,
-          data: history.map((r) => r.avgSpeed),
+          data: speedData,
           lineStyle: { width: 2, color: dark ? '#34d399' : '#059669' },
           itemStyle: { color: dark ? '#34d399' : '#059669' }
         }
@@ -450,18 +856,33 @@ function renderLineChart(st, history) {
     },
     true
   )
+  lineInitialized = true
 }
 
 onMounted(() => {
+  isUnmounted = false
   window.addEventListener('resize', handleResize)
+  window.addEventListener('utfp-alert-event', handleWsAlertEvent)
   loadAll()
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   window.removeEventListener('resize', handleResize)
+  window.removeEventListener('utfp-alert-event', handleWsAlertEvent)
+  if (refreshTimer) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
   mapChart?.dispose()
   lineChart?.dispose()
   rankChart?.dispose()
+  mapChart = null
+  lineChart = null
+  rankChart = null
+  mapInitialized = false
+  lineInitialized = false
+  rankInitialized = false
 })
 </script>
 
@@ -500,6 +921,179 @@ onUnmounted(() => {
   border-radius: 50%;
   background: #22c55e;
   box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+}
+.pulse-dot.is-active {
+  animation: sim-breathe 1.8s ease-in-out infinite;
+}
+.sim-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  transition: background-color 0.2s, border-color 0.2s;
+}
+.theme-dark .sim-bar {
+  background: #0f172a;
+  border-color: #1e293b;
+}
+.sim-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.sim-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  cursor: default;
+}
+.sim-status-pill.is-running {
+  color: #15803d;
+  background: #ecfdf5;
+  border-color: #86efac;
+}
+.theme-dark .sim-status-pill.is-running {
+  color: #4ade80;
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.42);
+}
+.sim-status-pill.is-stopped {
+  color: #475569;
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+.theme-dark .sim-status-pill.is-stopped {
+  color: #94a3b8;
+  background: #1e293b;
+  border-color: #334155;
+}
+.sim-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+.theme-dark .sim-status-dot {
+  background: #64748b;
+}
+.sim-status-dot.breathing {
+  background: #22c55e;
+  box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+  animation: sim-breathe 1.6s ease-in-out infinite;
+}
+@keyframes sim-breathe {
+  0% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+  }
+  65% {
+    transform: scale(1.08);
+    box-shadow: 0 0 0 6px rgba(34, 197, 94, 0);
+  }
+  100% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0);
+  }
+}
+.sim-tracked-meta {
+  font-size: 12px;
+  color: #64748b;
+}
+.sim-tracked-meta b {
+  color: #0f172a;
+}
+.theme-dark .sim-tracked-meta {
+  color: #94a3b8;
+}
+.theme-dark .sim-tracked-meta b {
+  color: #e2e8f0;
+}
+.sim-bar-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.sim-control-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sim-switch-item {
+  cursor: pointer;
+  user-select: none;
+}
+.sim-control-label {
+  font-size: 12px;
+  color: #475569;
+  white-space: nowrap;
+}
+.theme-dark .sim-control-label {
+  color: #cbd5e1;
+}
+.sim-interval-select {
+  width: 88px;
+}
+.sim-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.theme-dark :deep(.sim-interval-select .el-select__wrapper) {
+  background-color: #1e293b;
+  box-shadow: 0 0 0 1px #334155 inset;
+}
+.theme-dark :deep(.sim-interval-select .el-select__selected-item),
+.theme-dark :deep(.sim-interval-select .el-select__placeholder),
+.theme-dark :deep(.sim-interval-select .el-select__caret) {
+  color: #e2e8f0;
+}
+.theme-dark :deep(.theme-toggle-btn),
+.theme-dark :deep(.sim-step-btn) {
+  background-color: #1e293b;
+  border-color: #334155;
+  color: #e2e8f0;
+}
+.theme-dark :deep(.theme-toggle-btn:hover),
+.theme-dark :deep(.sim-step-btn:hover:not(.is-disabled)) {
+  background-color: #273549;
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+.theme-dark :deep(.sim-step-btn.is-disabled) {
+  background-color: #162033;
+  border-color: #1e293b;
+  color: #64748b;
+}
+.theme-dark :deep(.sim-reset-btn.is-plain) {
+  background-color: rgba(239, 68, 68, 0.12);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+}
+.theme-dark :deep(.sim-reset-btn.is-plain:hover:not(.is-disabled)) {
+  background-color: #ef4444;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+.theme-dark :deep(.sim-reset-btn.is-plain.is-disabled) {
+  background-color: #162033;
+  border-color: #1e293b;
+  color: #64748b;
 }
 .mb { margin-bottom: 14px; }
 .themed-card {

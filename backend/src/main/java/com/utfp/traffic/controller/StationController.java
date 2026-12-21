@@ -352,7 +352,7 @@ public class StationController {
         return ApiResponse.ok(result);
     }
 
-    static int evaluateCongestionLevel(int flow, BigDecimal speed, int flowThreshold, BigDecimal speedThreshold) {
+    public static int evaluateCongestionLevel(int flow, BigDecimal speed, int flowThreshold, BigDecimal speedThreshold) {
         int safeFlowThreshold = flowThreshold > 0 ? flowThreshold : 1200;
         BigDecimal safeSpeedThreshold = (speedThreshold != null && speedThreshold.compareTo(BigDecimal.ZERO) > 0)
                 ? speedThreshold

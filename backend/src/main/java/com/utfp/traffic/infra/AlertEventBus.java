@@ -62,6 +62,25 @@ public class AlertEventBus {
         });
     }
 
+    public void publishTrafficUpdated(String virtualTime, int recordsInserted, int alertsCreated) {
+        CompletableFuture.runAsync(() -> {
+            try {
+                String now = OffsetDateTime.now().toString();
+                Map<String, Object> wsPayload = new LinkedHashMap<>();
+                wsPayload.put("eventType", "TRAFFIC_UPDATED");
+                wsPayload.put("virtualTime", virtualTime);
+                wsPayload.put("recordsInserted", recordsInserted);
+                wsPayload.put("alertsCreated", alertsCreated);
+                wsPayload.put("timestamp", now);
+
+                messagingTemplate.convertAndSend(WS_TOPIC, wsPayload);
+                publishedCount.incrementAndGet();
+            } catch (Exception ex) {
+                log.warn("异步广播实时流量刷新事件失败: {}", ex.getMessage());
+            }
+        });
+    }
+
     public long getPublishedCount() {
         return publishedCount.get();
     }
