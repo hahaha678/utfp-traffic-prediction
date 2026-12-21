@@ -14,7 +14,14 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.setItem('utfp_user', JSON.stringify(data.user))
   }
 
-  function logout() {
+  async function logout() {
+    if (token.value) {
+      try {
+        await http.post('/auth/logout')
+      } catch {
+        // 即使后端已过期也继续清理本地登录态
+      }
+    }
     token.value = ''
     user.value = null
     localStorage.removeItem('utfp_token')

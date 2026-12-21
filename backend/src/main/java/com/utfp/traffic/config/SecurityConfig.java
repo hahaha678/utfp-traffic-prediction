@@ -44,6 +44,11 @@ public class SecurityConfig {
                 .requestMatchers(
                         "/api/v1/auth/login",
                         "/api/v1/health",
+                        "/ws/**",
+                        "/actuator/health",
+                        "/actuator/info",
+                        "/actuator/circuitbreakers",
+                        "/actuator/ratelimiters",
                         "/swagger-ui.html",
                         "/swagger-ui/**",
                         "/v3/api-docs/**",

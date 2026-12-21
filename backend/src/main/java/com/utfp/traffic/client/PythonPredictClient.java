@@ -2,6 +2,10 @@ package com.utfp.traffic.client;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -15,6 +19,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Python FastAPI 短时预测微服务客户端（含超时自动降级至 Java 本地算法）
@@ -28,20 +33,40 @@ public class PythonPredictClient {
     private final int timeoutMs;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
+    private final CircuitBreaker circuitBreaker;
 
-    public PythonPredictClient(
-            @Value("${utfp.predict-service.url:http://127.0.0.1:8001}") String serviceUrl,
-            @Value("${utfp.predict-service.timeout-ms:5000}") int timeoutMs,
-            ObjectMapper objectMapper) {
+    /** 兼容单元测试的 3 参数构造器 */
+    public PythonPredictClient(String serviceUrl, int timeoutMs, ObjectMapper objectMapper) {
         this.serviceUrl = serviceUrl == null ? "" : serviceUrl.replaceAll("/+$", "");
         this.timeoutMs = timeoutMs;
         this.objectMapper = objectMapper;
+        this.circuitBreaker = null;
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(timeoutMs))
+                .build();
+    }
+
+    @Autowired
+    public PythonPredictClient(
+            @Value("${utfp.predict-service.url:http://127.0.0.1:8001}") String serviceUrl,
+            @Value("${utfp.predict-service.timeout-ms:5000}") int timeoutMs,
+            ObjectMapper objectMapper,
+            ObjectProvider<CircuitBreakerRegistry> cbRegistryProvider) {
+        this.serviceUrl = serviceUrl == null ? "" : serviceUrl.replaceAll("/+$", "");
+        this.timeoutMs = timeoutMs;
+        this.objectMapper = objectMapper;
+        CircuitBreakerRegistry reg = cbRegistryProvider.getIfAvailable();
+        this.circuitBreaker = reg != null ? reg.circuitBreaker("pythonPredict") : null;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(timeoutMs))
                 .build();
     }
 
     public PredictResult predict(Long stationId, String modelName, int horizonSteps, List<Map<String, Object>> history) {
+        if (circuitBreaker != null && !circuitBreaker.tryAcquirePermission()) {
+            return fallbackEwma(horizonSteps, history);
+        }
+        long startNs = System.nanoTime();
         try {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("station_id", stationId);
@@ -62,6 +87,9 @@ public class PythonPredictClient {
                 JsonNode root = objectMapper.readTree(resp.body());
                 List<Map<String, Object>> series = parseSeries(root.path("predicted_series"));
                 if (!series.isEmpty()) {
+                    if (circuitBreaker != null) {
+                        circuitBreaker.onSuccess(System.nanoTime() - startNs, TimeUnit.NANOSECONDS);
+                    }
                     JsonNode m = root.path("metrics");
                     return new PredictResult(
                             root.path("model_used").asText(modelName),
@@ -73,14 +101,21 @@ public class PythonPredictClient {
                     );
                 }
             }
-        } catch (Exception ignored) {
+            if (circuitBreaker != null) {
+                circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS,
+                        new IllegalStateException("HTTP " + resp.statusCode()));
+            }
+        } catch (Exception ex) {
+            if (circuitBreaker != null) {
+                circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS, ex);
+            }
             // 降级到 Java 本地 EWMA 保障系统高可用
         }
         return fallbackEwma(horizonSteps, history);
     }
 
     /**
-     * 调用 Python 微服务进行双模型（MLP_NN vs EWMA）对比预测；异常或超时自动降级至 Java 本地实现
+     * 调用 Python 微服务进行双模型（MLP_NN vs EWMA）对比预测；受 Resilience4j 熔断保护，异常或超时自动降级至 Java 本地实现
      */
     public CompareResult predictCompare(Long stationId,
                                         int horizonSteps,
@@ -88,6 +123,9 @@ public class PythonPredictClient {
                                         List<Double> neighborFlows) {
         long startNs = System.nanoTime();
         List<Double> safeNeighbors = neighborFlows == null ? List.of() : neighborFlows;
+        if (circuitBreaker != null && !circuitBreaker.tryAcquirePermission()) {
+            return fallbackCompare(horizonSteps, history, safeNeighbors, 0);
+        }
         try {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("station_id", stationId);
@@ -109,11 +147,21 @@ public class PythonPredictClient {
                 ModelOutput mlp = parseModelOutput(root.path("mlp_nn"));
                 ModelOutput ewma = parseModelOutput(root.path("ewma"));
                 if (!mlp.predictedSeries().isEmpty() && !ewma.predictedSeries().isEmpty()) {
+                    if (circuitBreaker != null) {
+                        circuitBreaker.onSuccess(System.nanoTime() - startNs, TimeUnit.NANOSECONDS);
+                    }
                     int elapsedMs = root.path("elapsed_ms").asInt((int) ((System.nanoTime() - startNs) / 1_000_000L));
                     return new CompareResult(mlp, ewma, false, elapsedMs);
                 }
             }
-        } catch (Exception ignored) {
+            if (circuitBreaker != null) {
+                circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS,
+                        new IllegalStateException("HTTP " + resp.statusCode()));
+            }
+        } catch (Exception ex) {
+            if (circuitBreaker != null) {
+                circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS, ex);
+            }
             // 降级到 Java 本地对比预测保障系统高可用
         }
         int elapsedMs = (int) ((System.nanoTime() - startNs) / 1_000_000L);

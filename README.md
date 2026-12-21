@@ -1,6 +1,6 @@
 # 基于 Web 的城市交通流量监测与短时预测系统 (UTFP)
 
-前后端分离 + “本地时序神经网络预测 & DeepSeek AI 调度副驾驶”双引擎交通监控平台。
+前后端分离 + **Spring AI 1.0（DeepSeek + `@Tool` 业务查库 + 多轮追问）** + **Redis/Caffeine 两级缓存与分布式锁** + **Resilience4j 熔断限流** + **WebSocket (STOMP) / Redis Stream 实时预警推送** 的企业级智能交通平台。
 
 ## 1. 目录结构
 
@@ -11,22 +11,24 @@ utfp-project/
 │   ├── seed_data.sql          # 初始化数据 (2账号 + 8济南卡口 + 768条15分钟流量记录 + 4条预警)
 │   └── sample_import.csv      # 测试“CSV 批量导入”功能的标准样例文件
 ├── predict-service/           # Python FastAPI 短时预测微服务 (端口 8001)
-│   ├── main.py                # FastAPI 入口 (/health, /predict/short-term)
-│   ├── models/mlp_nn_model.py # 轻量时序神经网络 (滑动窗口 + 周期时间编码 + MLP)
+│   ├── main.py                # FastAPI 入口 (/health, /predict/short-term, /predict/compare)
+│   ├── models/mlp_nn_model.py # 轻量一阶残差时序神经网络 (支持空间邻站融合)
 │   ├── models/ewma_model.py   # 经典双指数平滑基线算法
 │   └── utils/metrics.py       # MAE / RMSE / MAPE 误差指标计算
 ├── backend/                   # Java Spring Boot 3 业务后端 (端口 8080)
-│   ├── pom.xml                # Spring Boot 3.4.5 + MyBatis-Plus + Security + JJWT
+│   ├── pom.xml                # Spring Boot 3.4.5 + Spring AI 1.0 + Redis + Resilience4j + WebSocket + Swagger
 │   └── src/main/java/com/utfp/traffic/
-│       ├── client/            # PythonPredictClient (含降级) & DeepSeekClient (SSE + 本地降级)
-│       ├── config/            # SecurityConfig + DataInitializer (自动确保默认账号可用)
-│       ├── controller/        # Auth / Dashboard / Station / Prediction / Alert
-│       ├── entity/ & mapper/  # 6 张核心表实体与 MyBatis-Plus Mapper
-│       └── security/          # JwtUtil & JwtAuthFilter
+│       ├── ai/                # TrafficAiTools (Spring AI @Tool 实时查库工具集)
+│       ├── client/            # PythonPredictClient & DeepSeekClient (Spring AI ChatClient + 熔断限流 + 降级)
+│       ├── infra/             # CacheAndLockService (Redis/Caffeine 缓存/JWT黑名单/锁) & AlertEventBus (Redis Stream + WS)
+│       ├── config/            # SecurityConfig + WebSocketConfig + OpenApiConfig (Swagger) + DataInitializer
+│       ├── controller/        # Auth / Dashboard / Station / Prediction / Alert / AuditLog / SystemStatus
+│       └── security/          # JwtUtil & JwtAuthFilter (含黑名单拦截)
 └── frontend/                  # Vue 3 + Vite + Element Plus + ECharts 前端 (端口 5173)
     └── src/
-        ├── assets/geo/jinan.json  # 济南主城区离线 GeoJSON 地图数据
-        └── views/                 # Login / Dashboard / Predict / Alerts / Stations
+        ├── assets/geo/jinan.json  # 济南主城区精细离线 GeoJSON 地图数据
+        ├── utils/wsClient.js      # 原生 WebSocket STOMP 实时预警订阅客户端
+        └── views/                 # Login / Dashboard / Predict / Alerts (含多轮AI追问) / Stations / AuditLogs
 ```
 
 ## 2. 快速启动指南（共 4 步）

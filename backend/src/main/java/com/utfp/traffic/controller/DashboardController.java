@@ -1,10 +1,13 @@
 package com.utfp.traffic.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.TrafficRecord;
+import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
@@ -15,24 +18,45 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.util.*;
 
-@Tag(name = "2. 交通态势监控大屏", description = "大屏核心 KPI 汇总与地图监测站点实时态势")
+@Tag(name = "2. 交通态势监控大屏", description = "大屏核心 KPI 汇总与地图监测站点实时态势（支持 Redis/Caffeine 30s 热点缓存）")
 @RestController
 @RequestMapping("/api/v1/dashboard")
 public class DashboardController {
+    public static final String CACHE_KEY_SUMMARY = "utfp:dashboard:summary";
+    public static final String CACHE_KEY_MAP_STATIONS = "utfp:dashboard:map-stations";
+    private static final Duration DASHBOARD_TTL = Duration.ofSeconds(30);
+
     private final RoadStationMapper stationMapper;
     private final TrafficRecordMapper recordMapper;
     private final CongestionAlertMapper alertMapper;
+    private final CacheAndLockService cacheAndLockService;
+    private final ObjectMapper objectMapper;
 
-    public DashboardController(RoadStationMapper stationMapper, TrafficRecordMapper recordMapper, CongestionAlertMapper alertMapper) {
+    public DashboardController(RoadStationMapper stationMapper,
+                               TrafficRecordMapper recordMapper,
+                               CongestionAlertMapper alertMapper,
+                               CacheAndLockService cacheAndLockService,
+                               ObjectMapper objectMapper) {
         this.stationMapper = stationMapper;
         this.recordMapper = recordMapper;
         this.alertMapper = alertMapper;
+        this.cacheAndLockService = cacheAndLockService;
+        this.objectMapper = objectMapper;
     }
 
     @GetMapping("/summary")
     public ApiResponse<Map<String, Object>> summary() {
+        String cached = cacheAndLockService.getCache(CACHE_KEY_SUMMARY);
+        if (cached != null) {
+            try {
+                Map<String, Object> parsed = objectMapper.readValue(cached, new TypeReference<>() {});
+                return ApiResponse.ok(parsed);
+            } catch (Exception ignored) {}
+        }
+
         List<RoadStation> stations = stationMapper.selectList(
                 new LambdaQueryWrapper<RoadStation>().eq(RoadStation::getStatus, 1));
         long totalFlow = 0;
@@ -63,18 +87,32 @@ public class DashboardController {
                 ? BigDecimal.valueOf(speedSum / speedCnt).setScale(1, RoundingMode.HALF_UP).doubleValue()
                 : 0.0;
 
-        return ApiResponse.ok(Map.of(
-                "totalFlow", totalFlow,
-                "avgSpeed", avgSpeed,
-                "totalStations", stations.size(),
-                "congestedStations", congestedCount,
-                "slowStations", slowCount,
-                "pendingAlerts", pendingAlerts
-        ));
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("totalFlow", totalFlow);
+        result.put("avgSpeed", avgSpeed);
+        result.put("totalStations", stations.size());
+        result.put("congestedStations", congestedCount);
+        result.put("slowStations", slowCount);
+        result.put("pendingAlerts", pendingAlerts);
+        result.put("cacheMode", cacheAndLockService.getCacheMode());
+
+        try {
+            cacheAndLockService.putCache(CACHE_KEY_SUMMARY, objectMapper.writeValueAsString(result), DASHBOARD_TTL);
+        } catch (Exception ignored) {}
+
+        return ApiResponse.ok(result);
     }
 
     @GetMapping("/map-stations")
     public ApiResponse<List<Map<String, Object>>> mapStations() {
+        String cached = cacheAndLockService.getCache(CACHE_KEY_MAP_STATIONS);
+        if (cached != null) {
+            try {
+                List<Map<String, Object>> parsed = objectMapper.readValue(cached, new TypeReference<>() {});
+                return ApiResponse.ok(parsed);
+            } catch (Exception ignored) {}
+        }
+
         List<RoadStation> stations = stationMapper.selectList(
                 new LambdaQueryWrapper<RoadStation>().eq(RoadStation::getStatus, 1).orderByAsc(RoadStation::getId));
         List<Map<String, Object>> result = new ArrayList<>();
@@ -100,6 +138,11 @@ public class DashboardController {
             item.put("recordTime", latest != null ? latest.getRecordTime().toString() : null);
             result.add(item);
         }
+
+        try {
+            cacheAndLockService.putCache(CACHE_KEY_MAP_STATIONS, objectMapper.writeValueAsString(result), DASHBOARD_TTL);
+        } catch (Exception ignored) {}
+
         return ApiResponse.ok(result);
     }
 }

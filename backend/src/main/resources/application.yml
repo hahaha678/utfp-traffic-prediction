@@ -11,6 +11,22 @@ spring:
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DB:utfp_traffic}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
     username: ${MYSQL_USER:root}
     password: ${MYSQL_PASSWORD:123456}
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 800ms
+      connect-timeout: 800ms
+  ai:
+    openai:
+      # 防止 .env 中 DEEPSEEK_API_KEY= 为空字符串时触发自动装配校验失败；真实 Key 由 SpringAiConfig 从 utfp.deepseek.api-key 安全注入
+      api-key: demo-local-fallback
+      base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+      chat:
+        options:
+          model: ${DEEPSEEK_MODEL:deepseek-chat}
+          temperature: 0.4
   servlet:
     multipart:
       max-file-size: 10MB
@@ -20,16 +36,54 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,circuitbreakers,ratelimiters
+  endpoint:
+    health:
+      show-details: always
+  health:
+    # 无 Redis 环境不让 /actuator/health 报错宕机，应用内部优雅降级至 Caffeine
+    redis:
+      enabled: false
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      pythonPredict:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 6
+        minimumNumberOfCalls: 3
+        failureRateThreshold: 50
+        waitDurationInOpenState: 20s
+        permittedNumberOfCallsInHalfOpenState: 2
+      deepseekAi:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 6
+        minimumNumberOfCalls: 3
+        failureRateThreshold: 50
+        waitDurationInOpenState: 30s
+        permittedNumberOfCallsInHalfOpenState: 2
+  ratelimiter:
+    instances:
+      deepseekAi:
+        limitForPeriod: 12
+        limitRefreshPeriod: 60s
+        timeoutDuration: 0s
+
 utfp:
   jwt:
-    # 生产环境请通过环境变量 JWT_SECRET 注入 >= 32 字节密钥
     secret: ${JWT_SECRET:UTFP_Traffic_Flow_Monitoring_Secret_Key_2026_Secure!}
     expire-hours: 24
+  redis:
+    # 是否启用 Redis（即使为 true，本机未起 Redis 时也会在 1 秒内无感降级至 Caffeine 内存模式）
+    enabled: ${REDIS_ENABLED:true}
   predict-service:
     url: ${PREDICT_SERVICE_URL:http://127.0.0.1:8001}
     timeout-ms: 5000
   deepseek:
-    # 建议通过环境变量 DEEPSEEK_API_KEY 配置，留空时自动启用本地规则引擎降级兜底
     api-key: ${DEEPSEEK_API_KEY:}
-    base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com/v1}
+    base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
     model: ${DEEPSEEK_MODEL:deepseek-chat}

@@ -8,6 +8,8 @@ import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.PredictionTask;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.TrafficRecord;
+import com.utfp.traffic.infra.AlertEventBus;
+import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.PredictionTaskMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
@@ -35,16 +37,21 @@ public class PredictionController {
     private final CongestionAlertMapper alertMapper;
     private final PythonPredictClient predictClient;
     private final ObjectMapper objectMapper;
+    private final CacheAndLockService cacheAndLockService;
+    private final AlertEventBus alertEventBus;
 
     public PredictionController(RoadStationMapper stationMapper, TrafficRecordMapper recordMapper,
                                 PredictionTaskMapper taskMapper, CongestionAlertMapper alertMapper,
-                                PythonPredictClient predictClient, ObjectMapper objectMapper) {
+                                PythonPredictClient predictClient, ObjectMapper objectMapper,
+                                CacheAndLockService cacheAndLockService, AlertEventBus alertEventBus) {
         this.stationMapper = stationMapper;
         this.recordMapper = recordMapper;
         this.taskMapper = taskMapper;
         this.alertMapper = alertMapper;
         this.predictClient = predictClient;
         this.objectMapper = objectMapper;
+        this.cacheAndLockService = cacheAndLockService;
+        this.alertEventBus = alertEventBus;
     }
 
     @PostMapping("/run")
@@ -278,6 +285,8 @@ public class PredictionController {
         alert.setMessage(message);
         alert.setStatus(0);
         alertMapper.insert(alert);
+        cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY);
+        alertEventBus.publishAlertEvent("ALERT_CREATED", alert.getId(), station.getId(), station.getStationName(), message);
         return new AlertCheckResult(alert.getId(), false, null, null);
     }
 

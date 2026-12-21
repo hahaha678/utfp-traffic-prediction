@@ -6,6 +6,8 @@ import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.TrafficRecord;
+import com.utfp.traffic.infra.AlertEventBus;
+import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
@@ -45,15 +47,21 @@ public class StationController {
     private final TrafficRecordMapper recordMapper;
     private final CongestionAlertMapper alertMapper;
     private final SysAuditLogMapper auditLogMapper;
+    private final CacheAndLockService cacheAndLockService;
+    private final AlertEventBus alertEventBus;
 
     public StationController(RoadStationMapper stationMapper,
                              TrafficRecordMapper recordMapper,
                              CongestionAlertMapper alertMapper,
-                             SysAuditLogMapper auditLogMapper) {
+                             SysAuditLogMapper auditLogMapper,
+                             CacheAndLockService cacheAndLockService,
+                             AlertEventBus alertEventBus) {
         this.stationMapper = stationMapper;
         this.recordMapper = recordMapper;
         this.alertMapper = alertMapper;
         this.auditLogMapper = auditLogMapper;
+        this.cacheAndLockService = cacheAndLockService;
+        this.alertEventBus = alertEventBus;
     }
 
     @GetMapping("/stations")
@@ -87,6 +95,7 @@ public class StationController {
         if (station.getStatus() == null) station.setStatus(1);
 
         stationMapper.insert(station);
+        evictDashboardCache();
         writeAuditLog(auth, httpReq, "CREATE_STATION",
                 String.format("新增卡口 #%d %s（%s）", station.getId(), station.getStationName(), station.getStationCode()));
         return ApiResponse.ok(station);
@@ -113,6 +122,7 @@ public class StationController {
 
         validateStation(existing, id);
         stationMapper.updateById(existing);
+        evictDashboardCache();
 
         RoadStation updated = stationMapper.selectById(id);
         writeAuditLog(auth, httpReq, "UPDATE_STATION",
@@ -129,6 +139,7 @@ public class StationController {
         if (existing == null) return ApiResponse.fail(404, "卡口不存在");
 
         stationMapper.deleteById(id);
+        evictDashboardCache();
         writeAuditLog(auth, httpReq, "DELETE_STATION",
                 String.format("删除卡口 #%d %s（%s）", id, existing.getStationName(), existing.getStationCode()));
         return ApiResponse.ok(null);
@@ -276,6 +287,7 @@ public class StationController {
                         alert.setStatus(0);
                         alertMapper.insert(alert);
                         alertsCreated++;
+                        alertEventBus.publishAlertEvent("ALERT_CREATED", alert.getId(), st.getId(), st.getStationName(), alert.getMessage());
                     }
                 } catch (Exception ex) {
                     failedRows.add(failedRow(lineNo, "解析或入库异常: " + ex.getMessage(), raw));
@@ -283,6 +295,9 @@ public class StationController {
             }
         }
 
+        if (imported > 0 || alertsCreated > 0) {
+            evictDashboardCache();
+        }
         String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "upload.csv";
         writeAuditLog(auth, httpReq, "IMPORT_CSV",
                 String.format("导入 %s：成功 %d 条，跳过 %d 条，失败 %d 条，触发预警 %d 条",
@@ -353,6 +368,10 @@ public class StationController {
         row.put("reason", reason);
         row.put("raw", raw);
         return row;
+    }
+
+    private void evictDashboardCache() {
+        cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY, DashboardController.CACHE_KEY_MAP_STATIONS);
     }
 
     private void writeAuditLog(Authentication auth, HttpServletRequest httpReq, String action, String target) {

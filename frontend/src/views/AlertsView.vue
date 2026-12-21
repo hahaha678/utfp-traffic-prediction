@@ -89,6 +89,36 @@
 
         <div class="ai-box">{{ aiText || '点击上方按钮流式生成拥堵成因分析与信号灯/警力疏导预案…' }}</div>
 
+        <!-- Spring AI 多轮追问面板 -->
+        <div class="followup-panel">
+          <div class="between" style="margin-bottom: 8px">
+            <strong style="font-size: 13px">💬 AI 调度副驾驶多轮追问（Spring AI @Tool 实时查库）</strong>
+            <div class="quick-q">
+              <el-button size="small" text bg @click="askFollowUp('如果延长主方向绿灯 15 秒，对相交方向有什么影响？')">
+                绿灯配时影响?
+              </el-button>
+              <el-button size="small" text bg @click="askFollowUp('周边同区哪些路段畅通，建议如何诱导绕行？')">
+                周边绕行分流?
+              </el-button>
+            </div>
+          </div>
+          <div v-if="chatTurns.length" class="chat-history">
+            <div v-for="(t, idx) in chatTurns" :key="idx" class="chat-turn">
+              <div class="chat-q"><strong>调度员：</strong>{{ t.user }}</div>
+              <div class="chat-a"><strong>AI 副驾驶：</strong>{{ t.assistant }}</div>
+            </div>
+          </div>
+          <div class="chat-input-row">
+            <el-input
+              v-model="chatQuestion"
+              placeholder="继续向 DeepSeek AI 追问该路口的配时、绕行或警力建议..."
+              :disabled="chatStreaming"
+              @keyup.enter="askFollowUp()"
+            />
+            <el-button type="primary" :loading="chatStreaming" @click="askFollowUp()">发送追问</el-button>
+          </div>
+        </div>
+
         <el-form label-position="top" style="margin-top: 14px">
           <el-form-item label="人工审核与最终处置记录">
             <el-input
@@ -132,6 +162,9 @@ const aiMode = ref('')
 const handleNote = ref('')
 const streaming = ref(false)
 const submitting = ref(false)
+const chatQuestion = ref('')
+const chatStreaming = ref(false)
+const chatTurns = ref([])
 
 let abortController = null
 
@@ -208,6 +241,72 @@ function selectAlert(a) {
   aiText.value = a.aiAdvice || ''
   handleNote.value = a.handleNote || ''
   aiMode.value = ''
+  loadChatHistory(a.id)
+}
+
+async function loadChatHistory(alertId) {
+  try {
+    const data = await http.get(`/alerts/${alertId}/ai-chat/history`)
+    chatTurns.value = Array.isArray(data) ? data : []
+  } catch {
+    chatTurns.value = []
+  }
+}
+
+async function askFollowUp(presetText) {
+  if (!selected.value || chatStreaming.value) return
+  const q = (typeof presetText === 'string' ? presetText : chatQuestion.value).trim()
+  if (!q) {
+    ElMessage.warning('请输入要追问的问题')
+    return
+  }
+  chatQuestion.value = ''
+  chatStreaming.value = true
+  const turn = { user: q, assistant: '' }
+  chatTurns.value.push(turn)
+  const reactiveTurn = chatTurns.value[chatTurns.value.length - 1]
+
+  try {
+    const token = localStorage.getItem('utfp_token')
+    const resp = await fetch(`/api/v1/alerts/${selected.value.id}/ai-chat`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ question: q })
+    })
+    if (!resp.ok || !resp.body) throw new Error('追问请求失败')
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    const processBlock = (block) => {
+      if (!block.trim()) return
+      let ev = 'message'
+      let dataLine = ''
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) ev = rawLine.slice(6).trim()
+        if (rawLine.startsWith('data:')) dataLine += rawLine.slice(5).trim()
+      }
+      if (!dataLine) return
+      const payload = JSON.parse(dataLine)
+      if (ev === 'meta') aiMode.value = payload.mode
+      if (ev === 'chunk') reactiveTurn.assistant += payload.content
+    }
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() || ''
+      for (const block of blocks) processBlock(block)
+    }
+    if (buffer.trim()) processBlock(buffer)
+  } catch (e) {
+    reactiveTurn.assistant = reactiveTurn.assistant || `请求失败：${e.message}`
+  } finally {
+    chatStreaming.value = false
+  }
 }
 
 async function generateAdvice() {
@@ -309,9 +408,17 @@ watch(
   }
 )
 
-onMounted(loadAlerts)
+function onWsAlertEvent() {
+  loadAlerts()
+}
+
+onMounted(() => {
+  loadAlerts()
+  window.addEventListener('utfp-alert-event', onWsAlertEvent)
+})
 onUnmounted(() => {
   abortCurrentStream()
+  window.removeEventListener('utfp-alert-event', onWsAlertEvent)
 })
 </script>
 
@@ -363,4 +470,31 @@ onUnmounted(() => {
   font-size: 13px;
   line-height: 1.7;
 }
+.followup-panel {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #dbeafe;
+  background: #f8fbff;
+}
+.quick-q { display: flex; gap: 6px; flex-wrap: wrap; }
+.chat-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 200px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+}
+.chat-turn {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.chat-q { color: #1e293b; margin-bottom: 4px; }
+.chat-a { color: #334155; white-space: pre-line; }
+.chat-input-row { display: flex; gap: 8px; }
 </style>

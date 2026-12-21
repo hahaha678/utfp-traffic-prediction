@@ -6,6 +6,19 @@
         <span>济南路网运行态势实时监测</span>
       </div>
       <div class="toolbar-actions">
+        <div v-if="mwStatus" class="mw-badges">
+          <el-tag size="small" type="primary" effect="plain">{{ mwStatus.aiEngine }}</el-tag>
+          <el-tag size="small" :type="mwStatus.redisOnline ? 'success' : 'info'" effect="plain">
+            缓存：{{ mwStatus.redisOnline ? 'Redis' : 'Caffeine 降级' }}
+          </el-tag>
+          <el-tag
+            size="small"
+            :type="mwStatus.circuitBreakers?.pythonPredict === 'CLOSED' ? 'success' : 'warning'"
+            effect="plain"
+          >
+            熔断器：{{ mwStatus.circuitBreakers?.pythonPredict || 'CLOSED' }}
+          </el-tag>
+        </div>
         <el-button size="small" @click="toggleTheme">
           {{ isDark ? '☀ 切换浅色办公' : '🌙 切换深色大屏' }}
         </el-button>
@@ -100,6 +113,7 @@ const router = useRouter()
 
 const isDark = ref(localStorage.getItem(THEME_KEY) === 'dark')
 const summary = ref({})
+const mwStatus = ref(null)
 const stations = ref([])
 const selected = ref(null)
 const selectedHistory = ref([])
@@ -137,8 +151,14 @@ function handleResize() {
 }
 
 async function loadAll() {
-  summary.value = await http.get('/dashboard/summary')
-  stations.value = await http.get('/dashboard/map-stations')
+  const [s, ms, mw] = await Promise.all([
+    http.get('/dashboard/summary'),
+    http.get('/dashboard/map-stations'),
+    http.get('/system/middleware-status').catch(() => null)
+  ])
+  summary.value = s
+  stations.value = ms
+  mwStatus.value = mw
   renderMap()
   if (stations.value.length) {
     await selectStation(stations.value[0])
@@ -404,6 +424,8 @@ onUnmounted(() => {
 }
 .theme-dark .meta { color: #94a3b8; }
 .theme-dark .meta b { color: #f1f5f9; }
+.toolbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mw-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .quick-jumps {
   display: flex;
   gap: 12px;
