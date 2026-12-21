@@ -72,11 +72,20 @@ public class DashboardController {
                             .orderByDesc(TrafficRecord::getRecordTime)
                             .last("LIMIT 1"));
             if (latest != null) {
-                totalFlow += latest.getFlowCount() * 12L;
-                speedSum += latest.getAvgSpeed().doubleValue();
-                speedCnt++;
-                if (latest.getCongestionLevel() == 2) congestedCount++;
-                else if (latest.getCongestionLevel() == 1) slowCount++;
+                if (latest.getRecordTime() != null) {
+                    Long sumFlow = recordMapper.sumFlowSince(s.getId(), latest.getRecordTime().minusHours(24));
+                    totalFlow += Math.round((sumFlow != null ? sumFlow : 0L) / 4.0);
+                } else {
+                    totalFlow += latest.getFlowCount() != null ? latest.getFlowCount() : 0L;
+                }
+                if (latest.getAvgSpeed() != null) {
+                    speedSum += latest.getAvgSpeed().doubleValue();
+                    speedCnt++;
+                }
+                if (latest.getCongestionLevel() != null) {
+                    if (latest.getCongestionLevel() == 2) congestedCount++;
+                    else if (latest.getCongestionLevel() == 1) slowCount++;
+                }
             }
         }
 

@@ -5,7 +5,7 @@
         <template #header>
           <div class="between">
             <strong>拥堵预警工单列表</strong>
-            <el-radio-group v-model="statusFilter" size="small" @change="loadAlerts">
+            <el-radio-group v-model="statusFilter" size="small" @change="onStatusFilterChange">
               <el-radio-button :value="null">全部</el-radio-button>
               <el-radio-button :value="0">待处理</el-radio-button>
               <el-radio-button :value="1">已处理</el-radio-button>
@@ -38,6 +38,17 @@
           </div>
         </div>
         <el-empty v-else description="当前筛选条件下暂无预警工单" />
+        <div v-if="total > 0" class="pager-wrap">
+          <el-pagination
+            v-model:current-page="page"
+            :page-size="pageSize"
+            :total="total"
+            size="small"
+            background
+            layout="total, prev, pager, next"
+            @current-change="loadAlerts"
+          />
+        </div>
       </el-card>
     </el-col>
 
@@ -115,7 +126,8 @@
               :disabled="chatStreaming"
               @keyup.enter="askFollowUp()"
             />
-            <el-button type="primary" :loading="chatStreaming" @click="askFollowUp()">发送追问</el-button>
+            <el-button v-if="!chatStreaming" type="primary" @click="askFollowUp()">发送追问</el-button>
+            <el-button v-else type="danger" plain @click="stopChatStreaming">停止</el-button>
           </div>
         </div>
 
@@ -156,6 +168,9 @@ const route = useRoute()
 
 const alerts = ref([])
 const statusFilter = ref(null)
+const page = ref(1)
+const pageSize = ref(10)
+const total = ref(0)
 const selected = ref(null)
 const aiText = ref('')
 const aiMode = ref('')
@@ -167,6 +182,7 @@ const chatStreaming = ref(false)
 const chatTurns = ref([])
 
 let abortController = null
+let chatAbortController = null
 
 function formatTime(val) {
   if (!val) return '-'
@@ -195,9 +211,27 @@ function abortCurrentStream() {
   streaming.value = false
 }
 
+function abortChatStream() {
+  if (chatAbortController) {
+    chatAbortController.abort()
+    chatAbortController = null
+  }
+  chatStreaming.value = false
+}
+
 function stopStreaming() {
   abortCurrentStream()
   ElMessage.info('已停止生成')
+}
+
+function stopChatStreaming() {
+  abortChatStream()
+  ElMessage.info('已停止追问生成')
+}
+
+function onStatusFilterChange() {
+  page.value = 1
+  loadAlerts()
 }
 
 function pickInitialAlert(list) {
@@ -217,9 +251,21 @@ function pickInitialAlert(list) {
 }
 
 async function loadAlerts() {
-  const qs = statusFilter.value === null ? '' : `?status=${statusFilter.value}`
-  const data = await http.get(`/alerts${qs}`)
-  alerts.value = Array.isArray(data) ? data : []
+  const params = {
+    page: page.value,
+    size: pageSize.value
+  }
+  if (statusFilter.value !== null) {
+    params.status = statusFilter.value
+  }
+  const data = await http.get('/alerts', { params })
+  if (Array.isArray(data)) {
+    alerts.value = data
+    total.value = data.length
+  } else {
+    alerts.value = Array.isArray(data?.records) ? data.records : []
+    total.value = Number(data?.total ?? alerts.value.length)
+  }
   const target = pickInitialAlert(alerts.value)
   if (target) {
     if (!selected.value || selected.value.id !== target.id) {
@@ -229,6 +275,7 @@ async function loadAlerts() {
     }
   } else {
     abortCurrentStream()
+    abortChatStream()
     selected.value = null
   }
 }
@@ -236,6 +283,7 @@ async function loadAlerts() {
 function selectAlert(a) {
   if (selected.value?.id !== a.id) {
     abortCurrentStream()
+    abortChatStream()
   }
   selected.value = a
   aiText.value = a.aiAdvice || ''
@@ -254,12 +302,16 @@ async function loadChatHistory(alertId) {
 }
 
 async function askFollowUp(presetText) {
-  if (!selected.value || chatStreaming.value) return
+  if (!selected.value) return
   const q = (typeof presetText === 'string' ? presetText : chatQuestion.value).trim()
   if (!q) {
     ElMessage.warning('请输入要追问的问题')
     return
   }
+  abortChatStream()
+  const controller = new AbortController()
+  chatAbortController = controller
+
   chatQuestion.value = ''
   chatStreaming.value = true
   const turn = { user: q, assistant: '' }
@@ -274,7 +326,8 @@ async function askFollowUp(presetText) {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ question: q })
+      body: JSON.stringify({ question: q }),
+      signal: controller.signal
     })
     if (!resp.ok || !resp.body) throw new Error('追问请求失败')
     const reader = resp.body.getReader()
@@ -303,9 +356,16 @@ async function askFollowUp(presetText) {
     }
     if (buffer.trim()) processBlock(buffer)
   } catch (e) {
+    if (e?.name === 'AbortError') {
+      if (!reactiveTurn.assistant) reactiveTurn.assistant = '（已中断生成）'
+      return
+    }
     reactiveTurn.assistant = reactiveTurn.assistant || `请求失败：${e.message}`
   } finally {
-    chatStreaming.value = false
+    if (chatAbortController === controller) {
+      chatAbortController = null
+      chatStreaming.value = false
+    }
   }
 }
 
@@ -418,6 +478,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   abortCurrentStream()
+  abortChatStream()
   window.removeEventListener('utfp-alert-event', onWsAlertEvent)
 })
 </script>
@@ -497,4 +558,5 @@ onUnmounted(() => {
 .chat-q { color: #1e293b; margin-bottom: 4px; }
 .chat-a { color: #334155; white-space: pre-line; }
 .chat-input-row { display: flex; gap: 8px; }
+.pager-wrap { margin-top: 12px; display: flex; justify-content: flex-end; }
 </style>

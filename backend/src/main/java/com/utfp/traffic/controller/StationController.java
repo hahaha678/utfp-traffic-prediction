@@ -65,15 +65,40 @@ public class StationController {
     }
 
     @GetMapping("/stations")
-    public ApiResponse<List<RoadStation>> list(@RequestParam(required = false) String keyword) {
+    public ApiResponse<?> list(@RequestParam(required = false) String keyword,
+                               @RequestParam(required = false) Integer page,
+                               @RequestParam(required = false) Integer size) {
+        LambdaQueryWrapper<RoadStation> qw = buildStationQuery(keyword);
+        if (page == null && size == null) {
+            qw.orderByAsc(RoadStation::getId);
+            return ApiResponse.ok(stationMapper.selectList(qw));
+        }
+
+        int safePage = (page == null || page < 1) ? 1 : page;
+        int safeSize = (size == null) ? 10 : Math.min(Math.max(size, 1), 100);
+        int offset = (safePage - 1) * safeSize;
+
+        Long totalObj = stationMapper.selectCount(buildStationQuery(keyword));
+        long total = totalObj != null ? totalObj : 0L;
+        List<RoadStation> records = stationMapper.selectList(
+                qw.orderByAsc(RoadStation::getId).last("LIMIT " + offset + ", " + safeSize));
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("records", records);
+        result.put("total", total);
+        result.put("page", safePage);
+        result.put("size", safeSize);
+        return ApiResponse.ok(result);
+    }
+
+    private LambdaQueryWrapper<RoadStation> buildStationQuery(String keyword) {
         LambdaQueryWrapper<RoadStation> qw = new LambdaQueryWrapper<>();
         if (keyword != null && !keyword.isBlank()) {
             qw.and(w -> w.like(RoadStation::getStationName, keyword)
                     .or().like(RoadStation::getDistrict, keyword)
                     .or().like(RoadStation::getStationCode, keyword));
         }
-        qw.orderByAsc(RoadStation::getId);
-        return ApiResponse.ok(stationMapper.selectList(qw));
+        return qw;
     }
 
     @PostMapping("/stations")
@@ -185,7 +210,8 @@ public class StationController {
             codeMap.put(s.getStationCode(), s);
         }
 
-        int imported = 0, skipped = 0, alertsCreated = 0;
+        int imported = 0, skipped = 0, alertsCreated = 0, alertsSkippedDuplicate = 0;
+        Set<Long> alertedStationsInBatch = new HashSet<>();
         List<Map<String, Object>> failedRows = new ArrayList<>();
 
         try (BufferedReader br = new BufferedReader(new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
@@ -257,7 +283,10 @@ public class StationController {
                     }
 
                     int threshold = st.getFlowThreshold() != null ? st.getFlowThreshold() : 1200;
-                    int level = flow >= threshold ? 2 : (flow >= threshold * 0.8 ? 1 : 0);
+                    BigDecimal speedThreshold = st.getSpeedThreshold() != null
+                            ? st.getSpeedThreshold()
+                            : BigDecimal.valueOf(25.0);
+                    int level = evaluateCongestionLevel(flow, speed, threshold, speedThreshold);
 
                     TrafficRecord exist = recordMapper.selectOne(new LambdaQueryWrapper<TrafficRecord>()
                             .eq(TrafficRecord::getStationId, st.getId())
@@ -278,16 +307,27 @@ public class StationController {
                     imported++;
 
                     if (level == 2) {
-                        CongestionAlert alert = new CongestionAlert();
-                        alert.setStationId(st.getId());
-                        alert.setAlertType("REALTIME");
-                        alert.setSeverity(2);
-                        alert.setMessage(String.format("CSV 导入触发实时拥堵预警：%s 流量 %d 辆/h（阈值 %d）。",
-                                st.getStationName(), flow, threshold));
-                        alert.setStatus(0);
-                        alertMapper.insert(alert);
-                        alertsCreated++;
-                        alertEventBus.publishAlertEvent("ALERT_CREATED", alert.getId(), st.getId(), st.getStationName(), alert.getMessage());
+                        boolean hasPendingRealtime = alertedStationsInBatch.contains(st.getId())
+                                || alertMapper.selectCount(new LambdaQueryWrapper<CongestionAlert>()
+                                        .eq(CongestionAlert::getStationId, st.getId())
+                                        .eq(CongestionAlert::getAlertType, "REALTIME")
+                                        .eq(CongestionAlert::getStatus, 0)) > 0;
+                        if (hasPendingRealtime) {
+                            alertedStationsInBatch.add(st.getId());
+                            alertsSkippedDuplicate++;
+                        } else {
+                            CongestionAlert alert = new CongestionAlert();
+                            alert.setStationId(st.getId());
+                            alert.setAlertType("REALTIME");
+                            alert.setSeverity(2);
+                            alert.setMessage(String.format("CSV 导入触发实时拥堵预警：%s 流量 %d 辆/h（阈值 %d），车速 %.1f km/h（阈值 %.1f km/h）。",
+                                    st.getStationName(), flow, threshold, speed.doubleValue(), speedThreshold.doubleValue()));
+                            alert.setStatus(0);
+                            alertMapper.insert(alert);
+                            alertsCreated++;
+                            alertedStationsInBatch.add(st.getId());
+                            alertEventBus.publishAlertEvent("ALERT_CREATED", alert.getId(), st.getId(), st.getStationName(), alert.getMessage());
+                        }
                     }
                 } catch (Exception ex) {
                     failedRows.add(failedRow(lineNo, "解析或入库异常: " + ex.getMessage(), raw));
@@ -307,8 +347,24 @@ public class StationController {
         result.put("imported", imported);
         result.put("skipped", skipped);
         result.put("alertsCreated", alertsCreated);
+        result.put("alertsSkippedDuplicate", alertsSkippedDuplicate);
         result.put("failedRows", failedRows);
         return ApiResponse.ok(result);
+    }
+
+    static int evaluateCongestionLevel(int flow, BigDecimal speed, int flowThreshold, BigDecimal speedThreshold) {
+        int safeFlowThreshold = flowThreshold > 0 ? flowThreshold : 1200;
+        BigDecimal safeSpeedThreshold = (speedThreshold != null && speedThreshold.compareTo(BigDecimal.ZERO) > 0)
+                ? speedThreshold
+                : BigDecimal.valueOf(25.0);
+        if (flow >= safeFlowThreshold || (speed != null && speed.compareTo(safeSpeedThreshold) <= 0)) {
+            return 2;
+        }
+        if (flow >= safeFlowThreshold * 0.8
+                || (speed != null && speed.compareTo(safeSpeedThreshold.multiply(BigDecimal.valueOf(1.25))) <= 0)) {
+            return 1;
+        }
+        return 0;
     }
 
     private void validateStation(RoadStation st, Long excludeId) {

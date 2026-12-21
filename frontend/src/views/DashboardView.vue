@@ -28,7 +28,7 @@
     <el-row :gutter="14" class="mb">
       <el-col :xs="12" :md="6">
         <el-card shadow="never" class="themed-card kpi-card">
-          <div class="kpi-label">估算日累计车流量</div>
+          <div class="kpi-label">近 24h 累计车流量</div>
           <div class="kpi-val">{{ (summary.totalFlow || 0).toLocaleString() }}</div>
         </el-card>
       </el-col>

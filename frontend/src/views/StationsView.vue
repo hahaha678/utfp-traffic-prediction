@@ -14,7 +14,7 @@
             placeholder="搜索卡口或行政区"
             clearable
             style="width: 200px"
-            @input="loadStations"
+            @input="onSearchInput"
           />
           <el-button :loading="downloadingTemplate" @click="downloadTemplate">
             下载 CSV 模板
@@ -70,6 +70,19 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <el-pagination
+      v-if="total > 0"
+      v-model:current-page="page"
+      v-model:page-size="pageSize"
+      :page-sizes="[5, 10, 20, 50]"
+      :total="total"
+      background
+      layout="total, sizes, prev, pager, next"
+      class="pager"
+      @current-change="loadStations"
+      @size-change="onPageSizeChange"
+    />
 
     <el-dialog
       v-model="dialogVisible"
@@ -146,6 +159,9 @@ const districts = ['历下区', '市中区', '槐荫区', '天桥区', '历城�
 
 const stations = ref([])
 const keyword = ref('')
+const page = ref(1)
+const pageSize = ref(10)
+const total = ref(0)
 const loading = ref(false)
 const downloadingTemplate = ref(false)
 const dialogVisible = ref(false)
@@ -229,12 +245,38 @@ const uploadHeaders = computed(() => ({
   Authorization: `Bearer ${localStorage.getItem('utfp_token') || ''}`
 }))
 
+function onSearchInput() {
+  page.value = 1
+  loadStations()
+}
+
+function onPageSizeChange() {
+  page.value = 1
+  loadStations()
+}
+
 async function loadStations() {
   loading.value = true
   try {
-    const qs = keyword.value ? `?keyword=${encodeURIComponent(keyword.value)}` : ''
-    const data = await http.get(`/stations${qs}`)
-    stations.value = Array.isArray(data) ? data : []
+    const params = {
+      page: page.value,
+      size: pageSize.value
+    }
+    if (keyword.value) {
+      params.keyword = keyword.value
+    }
+    const data = await http.get('/stations', { params })
+    if (Array.isArray(data)) {
+      stations.value = data
+      total.value = data.length
+    } else {
+      stations.value = Array.isArray(data?.records) ? data.records : []
+      total.value = Number(data?.total ?? stations.value.length)
+      if (stations.value.length === 0 && page.value > 1) {
+        page.value -= 1
+        await loadStations()
+      }
+    }
   } finally {
     loading.value = false
   }
@@ -352,6 +394,7 @@ function onUploadSuccess(res) {
     imported: d.imported ?? 0,
     skipped: d.skipped ?? 0,
     alertsCreated: d.alertsCreated ?? 0,
+    alertsSkippedDuplicate: d.alertsSkippedDuplicate ?? 0,
     failedRows
   }
   if (failedRows.length > 0) {
@@ -393,5 +436,10 @@ onMounted(loadStations)
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   color: #334155;
+}
+.pager {
+  margin-top: 14px;
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

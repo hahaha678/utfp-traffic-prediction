@@ -64,12 +64,43 @@ public class AlertController {
     }
 
     @GetMapping
-    public ApiResponse<List<Map<String, Object>>> list(@RequestParam(required = false) Integer status) {
+    public ApiResponse<?> list(@RequestParam(required = false) Integer status,
+                               @RequestParam(required = false) Long stationId,
+                               @RequestParam(required = false) Integer page,
+                               @RequestParam(required = false) Integer size) {
+        LambdaQueryWrapper<CongestionAlert> qw = buildAlertQuery(status, stationId)
+                .orderByAsc(CongestionAlert::getStatus)
+                .orderByDesc(CongestionAlert::getCreatedAt);
+
+        if (page == null && size == null) {
+            List<CongestionAlert> alerts = alertMapper.selectList(qw);
+            return ApiResponse.ok(enrichAlerts(alerts));
+        }
+
+        int safePage = (page == null || page < 1) ? 1 : page;
+        int safeSize = (size == null) ? 10 : Math.min(Math.max(size, 1), 100);
+        int offset = (safePage - 1) * safeSize;
+
+        Long totalObj = alertMapper.selectCount(buildAlertQuery(status, stationId));
+        long total = totalObj != null ? totalObj : 0L;
+        List<CongestionAlert> alerts = alertMapper.selectList(qw.last("LIMIT " + offset + ", " + safeSize));
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("records", enrichAlerts(alerts));
+        result.put("total", total);
+        result.put("page", safePage);
+        result.put("size", safeSize);
+        return ApiResponse.ok(result);
+    }
+
+    private LambdaQueryWrapper<CongestionAlert> buildAlertQuery(Integer status, Long stationId) {
         LambdaQueryWrapper<CongestionAlert> qw = new LambdaQueryWrapper<>();
         if (status != null) qw.eq(CongestionAlert::getStatus, status);
-        qw.orderByAsc(CongestionAlert::getStatus).orderByDesc(CongestionAlert::getCreatedAt);
+        if (stationId != null) qw.eq(CongestionAlert::getStationId, stationId);
+        return qw;
+    }
 
-        List<CongestionAlert> alerts = alertMapper.selectList(qw);
+    private List<Map<String, Object>> enrichAlerts(List<CongestionAlert> alerts) {
         Map<Long, RoadStation> stMap = new HashMap<>();
         for (RoadStation s : stationMapper.selectList(null)) stMap.put(s.getId(), s);
 
@@ -104,7 +135,7 @@ public class AlertController {
             m.put("handledAt", a.getHandledAt());
             result.add(m);
         }
-        return ApiResponse.ok(result);
+        return result;
     }
 
     @PostMapping(value = "/{id}/ai-advice", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
