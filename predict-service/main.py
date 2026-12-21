@@ -10,7 +10,7 @@ from models.mlp_nn_model import predict_neural_network
 app = FastAPI(
     title="UTFP Short-term Traffic Prediction Service",
     description="城市交通流量短时预测微服务（支持轻量时序神经网络 MLP_NN/LSTM 与 EWMA 指数平滑对比）",
-    version="1.0.0",
+    version="1.2.0",
 )
 
 

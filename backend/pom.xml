@@ -13,7 +13,7 @@
 
     <groupId>com.utfp</groupId>
     <artifactId>utfp-backend</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
     <name>utfp-backend</name>
     <description>基于 Web 的城市交通流量监测与短时预测系统业务后端（Spring AI + Redis + Resilience4j + WebSocket）</description>
 
