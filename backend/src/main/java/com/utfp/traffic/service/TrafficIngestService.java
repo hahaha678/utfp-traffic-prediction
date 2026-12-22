@@ -9,6 +9,7 @@ import com.utfp.traffic.entity.TrafficRecord;
 import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
+import com.utfp.traffic.vo.ingest.IngestStatsVO;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -231,29 +232,52 @@ public class TrafficIngestService {
     }
 
     /**
-     * 返回实时上报管道统计指标（匹配 benchmark_concurrency.py 与运维观测口径）。
+     * 返回强类型实时上报管道统计视图（匹配 /api/v1/ingest/stats 与压测脚本口径）。
      */
-    public Map<String, Object> getStats() {
+    public IngestStatsVO getStatsVO() {
         int queued = queue.size();
         int inFlight = inFlightCount.get();
         long flushed = flushedCount.get();
+        return new IngestStatsVO(
+                queued + inFlight,
+                queued,
+                inFlight,
+                queueCapacity,
+                permits.availablePermits(),
+                acceptedCount.get(),
+                flushed,
+                flushed,
+                deduplicatedCount.get(),
+                failedCount.get(),
+                rejectedCount.get(),
+                batchFlushes.get(),
+                flushBatchSize,
+                flushIntervalMs,
+                stationCacheByCode.size()
+        );
+    }
 
+    /**
+     * 返回实时上报管道统计指标（匹配 benchmark_concurrency.py 与运维观测口径）。
+     */
+    public Map<String, Object> getStats() {
+        IngestStatsVO vo = getStatsVO();
         Map<String, Object> stats = new LinkedHashMap<>();
-        stats.put("queueSize", queued + inFlight);
-        stats.put("queuedCount", queued);
-        stats.put("inFlightCount", inFlight);
-        stats.put("queueCapacity", queueCapacity);
-        stats.put("availablePermits", permits.availablePermits());
-        stats.put("acceptedCount", acceptedCount.get());
-        stats.put("flushedCount", flushed);
-        stats.put("persistedCount", flushed);
-        stats.put("deduplicatedCount", deduplicatedCount.get());
-        stats.put("failedCount", failedCount.get());
-        stats.put("rejectedCount", rejectedCount.get());
-        stats.put("batchFlushes", batchFlushes.get());
-        stats.put("flushBatchSize", flushBatchSize);
-        stats.put("flushIntervalMs", flushIntervalMs);
-        stats.put("stationCacheSize", stationCacheByCode.size());
+        stats.put("queueSize", vo.queueSize());
+        stats.put("queuedCount", vo.queuedCount());
+        stats.put("inFlightCount", vo.inFlightCount());
+        stats.put("queueCapacity", vo.queueCapacity());
+        stats.put("availablePermits", vo.availablePermits());
+        stats.put("acceptedCount", vo.acceptedCount());
+        stats.put("flushedCount", vo.flushedCount());
+        stats.put("persistedCount", vo.persistedCount());
+        stats.put("deduplicatedCount", vo.deduplicatedCount());
+        stats.put("failedCount", vo.failedCount());
+        stats.put("rejectedCount", vo.rejectedCount());
+        stats.put("batchFlushes", vo.batchFlushes());
+        stats.put("flushBatchSize", vo.flushBatchSize());
+        stats.put("flushIntervalMs", vo.flushIntervalMs());
+        stats.put("stationCacheSize", vo.stationCacheSize());
         return stats;
     }
 

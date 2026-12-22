@@ -16,7 +16,7 @@
 
 <script setup>
 import { onMounted, ref, watch } from 'vue'
-import * as echarts from 'echarts'
+import echarts from '../../utils/echarts'
 import jinanGeo from '../../assets/geo/jinan.json'
 import { useECharts } from '../../composables/useECharts'
 import { levelColor, levelText } from './dashboardHelpers'

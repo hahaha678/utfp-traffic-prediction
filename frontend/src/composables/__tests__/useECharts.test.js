@@ -6,8 +6,10 @@ const echartsState = vi.hoisted(() => ({
   initMock: vi.fn()
 }))
 
-vi.mock('echarts', () => ({
-  init: (...args) => echartsState.initMock(...args)
+vi.mock('../../utils/echarts', () => ({
+  default: {
+    init: (...args) => echartsState.initMock(...args)
+  }
 }))
 
 import { useECharts } from '../useECharts'

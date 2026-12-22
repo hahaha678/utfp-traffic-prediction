@@ -3,6 +3,8 @@ package com.utfp.traffic.controller;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.infra.RateLimit;
 import com.utfp.traffic.service.TrafficIngestService;
+import com.utfp.traffic.vo.ingest.IngestAcceptedVO;
+import com.utfp.traffic.vo.ingest.IngestStatsVO;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.HttpStatus;
@@ -10,9 +12,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 @Tag(name = "11. 高并发流量上报网关", description = "高并发交通流量批量异步上报、队列背压削峰与管道实时状态观测")
 @RestController
@@ -37,7 +37,7 @@ public class IngestController {
             key = "ingest:traffic",
             message = "流量上报请求过于频繁，请稍后重试"
     )
-    public ResponseEntity<ApiResponse<Map<String, Object>>> ingestTraffic(@RequestBody IngestBatchRequest request) {
+    public ResponseEntity<ApiResponse<IngestAcceptedVO>> ingestTraffic(@RequestBody IngestBatchRequest request) {
         if (request == null || request.getRecords() == null || request.getRecords().isEmpty()) {
             throw new IllegalArgumentException("上报记录列表 records 不能为空（单次需 1~500 条）");
         }
@@ -48,12 +48,7 @@ public class IngestController {
         TrafficIngestService.IngestResult result = trafficIngestService.ingestBatch(
                 request.getRecords(), request.isSyncFlush());
 
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("accepted", result.accepted());
-        data.put("flushed", result.flushed());
-        data.put("syncFlush", result.syncFlush());
-        data.put("queueSize", result.queueSize());
-        data.put("queueCapacity", result.queueCapacity());
+        IngestAcceptedVO data = IngestAcceptedVO.from(result);
 
         return ResponseEntity.status(HttpStatus.ACCEPTED)
                 .body(new ApiResponse<>(202, "accepted", data));
@@ -61,8 +56,8 @@ public class IngestController {
 
     @Operation(summary = "查询异步上报管道实时状态", description = "返回当前队列水位、累计接收/落盘/去重/失败/背压拒绝数等实时指标")
     @GetMapping("/stats")
-    public ApiResponse<Map<String, Object>> stats() {
-        return ApiResponse.ok(trafficIngestService.getStats());
+    public ApiResponse<IngestStatsVO> stats() {
+        return ApiResponse.ok(trafficIngestService.getStatsVO());
     }
 
     public static class IngestBatchRequest {

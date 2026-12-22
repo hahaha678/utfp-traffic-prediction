@@ -39,7 +39,7 @@ UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量
 | 模块 | 业务功能 | 适用角色 |
 |------|----------|----------|
 | 交通态势大屏 | 近 24 小时 KPI 汇总、济南主城区离线地图卡口态势、各区拥堵指数排名；路况变化时实时推送原地刷新 | 全部 |
-| 短时流量预测 | 支持 `ST_GRU`（ONNX 轻量时空残差 GRU，默认权重基于合成双峰数据训练）、`MLP_NN` 与 `EWMA` 三种模型（单模型接口保留 `LSTM` 参数别名向后兼容，实际由 `MLP_NN` 执行），预测未来 1~24 步（每步 15 分钟），支持双模型同屏对比、MAE / RMSE / MAPE 误差评估及相邻卡口空间融合 | 全部 |
+| 短时流量预测 | 支持 `ST_GRU`（ONNX 轻量时空残差 GRU，默认权重基于合成双峰数据训练）、`MLP_NN` 与 `EWMA` 三种模型（单模型接口保留 `LSTM` 参数别名向后兼容，实际由 `MLP_NN` 执行），预测未来 1~24 步（每步 15 分钟），支持三模型（`ST_GRU` / `MLP_NN` / `EWMA`）同屏对比、MAE / RMSE / MAPE 误差评估及相邻卡口空间融合 | 全部 |
 | 拥堵预警与 AI 调度 | 预警工单检索、派单、处置闭环与并发防覆盖；集成 DeepSeek AI 调度助手以流式输出疏导方案，支持多轮追问并实时查询卡口与预警数据 | 全部 |
 | 卡口与数据管理 | 卡口增删改查、24 小时历史流量曲线、CSV 模板下载与批量导入（逐行校验与去重入库） | 查询：全部；编辑：ADMIN |
 | 批量流量上报网关 | 面向卡口/采集网关的高并发异步批量流量上报接口（`POST /api/v1/ingest/traffic`）及队列状态观测 | 上报：ADMIN；观测：全部 |
@@ -74,7 +74,7 @@ flowchart LR
 |----|--------|
 | 前端与网关 | Vue 3.5、Vite 6、Element Plus、ECharts 5、Pinia、Vue Router、原生 WebSocket STOMP 客户端、Nginx |
 | 后端 | Spring Boot 3.4.5、Spring Security + JJWT、MyBatis-Plus、Flyway、Spring AI 1.0（OpenAI 兼容协议接入 DeepSeek）、Resilience4j、Redis + Caffeine、WebSocket (STOMP)、springdoc-openapi |
-| 预测服务 | Python FastAPI、NumPy、scikit-learn |
+| 预测服务 | Python FastAPI、ONNX Runtime、NumPy、scikit-learn |
 | 存储 | MySQL 8.0（6 张核心表）、Redis（可选） |
 
 ## 3. 环境要求
@@ -305,7 +305,7 @@ utfp-traffic-prediction/
 | 1. 认证授权与健康检查 | `/api/v1/auth`、`/api/v1/health` | 登录、退出（令牌加入黑名单）、获取当前用户 |
 | 2. 交通态势监控大屏 | `/api/v1/dashboard` | KPI 汇总、地图卡口、各区排名 |
 | 3. 监测卡口与 CSV 数据管理 | `/api/v1/stations`、`/api/v1/records` | 卡口增删改查、历史曲线、CSV 导入 |
-| 4. 短时交通流量预测与评估 | `/api/v1/predictions` | 单模型预测、双模型对比、历史记录 |
+| 4. 短时交通流量预测与评估 | `/api/v1/predictions` | 单模型预测、三模型时空对比、历史记录 |
 | 5. 拥堵预警与 AI 调度助手 | `/api/v1/alerts` | 工单、派单、处置；`ai-advice` / `ai-chat` 以 SSE 流式返回 |
 | 6. 安全审计日志 | `/api/v1/audit-logs` | 仅 ADMIN |
 | 7. 系统中间件与可观测性监控 | `/api/v1/system` | 中间件运行状态、JVM/HTTP/缓存/线程池/慢接口全景监控 |
@@ -367,14 +367,14 @@ python scripts/convert_pems.py --input pems08.csv --output utfp_import.csv --sta
 **Linux / macOS（`bash`）**：
 
 ```bash
-# 后端单元测试（104 项：TraceId/MDC/全局异常处理/AOP审计/Prometheus指标/SingleFlight/乐观锁/限流/幂等/异步削峰/降级真实回测/辅助特征清洗/模拟引擎等）
+# 后端单元测试（164 项：TraceId/MDC/全局异常处理/AOP审计/Prometheus指标/SingleFlight/乐观锁/限流/幂等/异步削峰与强类型VO/降级真实回测/辅助特征清洗/模拟引擎等）
 (cd backend && mvn test)
 
-# 预测服务单元测试（18 项：含 ST_GRU ONNX 推理与降级上报、零值/越界特征清洗、LSTM 别名返回 MLP_NN、X-Trace-Id CRLF 清洗校验）
+# 预测服务单元测试（24 项：含 ST_GRU ONNX 推理与降级上报、MLP LRU+TTL 缓存隔离、零值/越界特征清洗、LSTM 别名返回 MLP_NN、X-Trace-Id CRLF 清洗校验）
 (cd predict-service && ./.venv/bin/python -m unittest discover -s tests -v)
 
-# 前端生产构建检查
-(cd frontend && npm run build)
+# 前端代码规范检查、Vitest 单元测试（40 项）与生产构建检查
+(cd frontend && npm run lint && npm run test && npm run build)
 
 # 高并发压测验证（需后端已运行于 127.0.0.1:8080，压测后自动清理临时卡口 BENCH-TMP）
 python3 scripts/benchmark_concurrency.py --mode full
@@ -383,14 +383,14 @@ python3 scripts/benchmark_concurrency.py --mode full
 **Windows（PowerShell）**：
 
 ```powershell
-# 后端单元测试（104 项）
+# 后端单元测试（164 项）
 Push-Location backend; mvn test; Pop-Location
 
-# 预测服务单元测试（18 项）
+# 预测服务单元测试（24 项）
 Push-Location predict-service; .\.venv\Scripts\python.exe -m unittest discover -s tests -v; Pop-Location
 
-# 前端生产构建检查
-Push-Location frontend; npm run build; Pop-Location
+# 前端代码规范检查、Vitest 单元测试（40 项）与生产构建检查
+Push-Location frontend; npm run lint; npm run test; npm run build; Pop-Location
 
 # 高并发压测验证（需后端已运行于 127.0.0.1:8080）
 python scripts/benchmark_concurrency.py --mode full

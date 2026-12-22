@@ -8,7 +8,7 @@ import {
   unref,
   watch
 } from 'vue'
-import * as echarts from 'echarts'
+import echarts from '../utils/echarts'
 
 /**
  * 通用 ECharts 生命周期与自适应管理 Composable。
