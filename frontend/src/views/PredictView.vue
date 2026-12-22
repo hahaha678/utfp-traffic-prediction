@@ -43,7 +43,7 @@
                 <el-tag size="small" :type="runtimeState.tagType" effect="light">
                   {{ runtimeState.tagText }}
                 </el-tag>
-                <el-tag size="small" :type="modelTagType(primaryModelName)" effect="plain">
+                <el-tag size="small" :type="getModelTagType(primaryModelName)" effect="plain">
                   主模型：{{ primaryModelName }}
                 </el-tag>
               </div>
@@ -70,180 +70,41 @@
       </el-col>
 
       <el-col :xs="24" :lg="10">
-        <el-card shadow="never" style="height: 100%">
-          <template #header>
-            <div class="between">
-              <strong>三模型误差指标对比</strong>
-              <span class="header-sub">越低越优</span>
-            </div>
-          </template>
-
-          <div v-if="result">
-            <el-table :data="metricsRows" border size="small" style="width: 100%">
-              <el-table-column label="指标" min-width="92">
-                <template #default="{ row }">
-                  <div class="metric-label-cell">
-                    <span>{{ row.label }}</span>
-                    <el-tooltip :content="row.tip" placement="top" effect="dark" :max-width="260">
-                      <el-icon class="tip-icon"><QuestionFilled /></el-icon>
-                    </el-tooltip>
-                  </div>
-                </template>
-              </el-table-column>
-              <el-table-column :label="stGruColumnLabel" align="right" min-width="92">
-                <template #default="{ row }">
-                  <span :class="{ 'best-val': row.bestKeys.includes('ST_GRU') }">
-                    {{ row.stGru }}{{ row.stGru !== '-' ? row.unit : '' }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column :label="result?.fallback ? '启发式降级' : 'MLP_NN'" align="right" min-width="88">
-                <template #default="{ row }">
-                  <span :class="{ 'best-val': row.bestKeys.includes('MLP_NN') }">
-                    {{ row.mlp }}{{ row.mlp !== '-' ? row.unit : '' }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column label="EWMA" align="right" min-width="80">
-                <template #default="{ row }">
-                  <span :class="{ 'best-val': row.bestKeys.includes('EWMA') }">
-                    {{ row.ewma }}{{ row.ewma !== '-' ? row.unit : '' }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column label="最优" align="center" width="84">
-                <template #default="{ row }">
-                  <el-tag
-                    v-if="row.winner !== 'TIE' && row.winner !== 'NONE'"
-                    size="small"
-                    :type="winnerTagType(row.winner)"
-                    effect="light"
-                  >
-                    {{ winnerTagLabel(row.winner) }}
-                  </el-tag>
-                  <span v-else class="tie-text">{{ row.winner === 'TIE' ? '持平' : '-' }}</span>
-                </template>
-              </el-table-column>
-            </el-table>
-
-            <div class="peak-box">
-              <div class="m-item">
-                <span>预测峰值流量 ({{ primaryModelName }})</span>
-                <b>{{ result.peakFlow }} 辆/h</b>
-              </div>
-              <div class="m-item">
-                <span>预计峰值时刻</span>
-                <b>{{ result.peakTime || '-' }}</b>
-              </div>
-              <div class="m-item">
-                <span>拥堵警戒阈值</span>
-                <b>{{ result.threshold }} 辆/h</b>
-              </div>
-            </div>
-
-            <el-alert
-              style="margin-top: 12px"
-              :type="result.alertTriggered ? 'error' : 'success'"
-              :closable="false"
-              show-icon
-            >
-              <template #title>
-                <div class="alert-title-row">
-                  <span>
-                    {{
-                      result.alertTriggered
-                        ? result.alertId
-                          ? `超出警戒阈值，已创建前瞻预警工单 #${result.alertId}`
-                          : result.existingAlertId
-                            ? `超出警戒阈值（该卡口已有待处理预警 #${result.existingAlertId}，未重复创建）`
-                            : '预测峰值超出警戒阈值，可手动派发预警工单'
-                        : '预测流量平稳，处于安全阈值内'
-                    }}
-                  </span>
-                </div>
-              </template>
-            </el-alert>
-
-            <div v-if="result.alertTriggered" class="dispatch-bar">
-              <el-button
-                v-if="result.existingAlertId && !result.alertId"
-                type="primary"
-                plain
-                @click="goAlerts(result.stationId)"
-              >
-                查看现有预警 (#{{ result.existingAlertId }}) →
-              </el-button>
-              <el-button
-                v-if="!result.alertId"
-                type="danger"
-                :loading="dispatching"
-                @click="dispatchAlert(false)"
-              >
-                主动派发预警工单
-              </el-button>
-              <el-button
-                v-else
-                type="primary"
-                plain
-                @click="goAlerts(result.stationId)"
-              >
-                前往预警中心处置 (#{{ result.alertId }}) →
-              </el-button>
-            </div>
-          </div>
-          <el-empty v-else description="点击“开始三模型时空对比预测”查看评估指标" />
-        </el-card>
+        <PredictMetricsCard
+          :result="result"
+          :primary-model-name="primaryModelName"
+          :st-gru-column-label="stGruColumnLabel"
+          :metrics-rows="metricsRows"
+          :dispatching="dispatching"
+          @dispatch="dispatchAlert(false)"
+          @go-alerts="goAlerts"
+        />
       </el-col>
     </el-row>
 
-    <el-card shadow="never">
-      <template #header>
-        <div class="between">
-          <strong>历史预测任务记录</strong>
-          <el-button size="small" :loading="historyLoading" @click="loadHistory">刷新记录</el-button>
-        </div>
-      </template>
-      <el-table :data="historyList" stripe v-loading="historyLoading" max-height="320" empty-text="暂无预测任务记录">
-        <el-table-column prop="id" label="ID" width="76" align="center" />
-        <el-table-column label="监测卡口" min-width="180">
-          <template #default="{ row }">
-            {{ stationMap.get(Number(row.stationId)) || `卡口 #${row.stationId}` }}
-          </template>
-        </el-table-column>
-        <el-table-column prop="modelName" label="预测模型" width="170">
-          <template #default="{ row }">
-            <el-tag size="small" :type="modelTagType(row.modelName)" effect="light">
-              {{ row.modelName }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="horizonSteps" label="步长" width="84" align="center">
-          <template #default="{ row }">{{ row.horizonSteps }} 步</template>
-        </el-table-column>
-        <el-table-column prop="mae" label="MAE" width="100" align="right">
-          <template #default="{ row }">{{ formatMetric(row.mae) }}</template>
-        </el-table-column>
-        <el-table-column prop="rmse" label="RMSE" width="100" align="right">
-          <template #default="{ row }">{{ formatMetric(row.rmse) }}</template>
-        </el-table-column>
-        <el-table-column prop="mape" label="MAPE (%)" width="110" align="right">
-          <template #default="{ row }">{{ formatMetric(row.mape) }}</template>
-        </el-table-column>
-        <el-table-column prop="createdAt" label="执行时间" width="180">
-          <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
-        </el-table-column>
-      </el-table>
-    </el-card>
+    <PredictHistoryCard
+      :history-list="historyList"
+      :loading="historyLoading"
+      :station-map="stationMap"
+      @refresh="loadHistory"
+    />
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import * as echarts from 'echarts'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { QuestionFilled } from '@element-plus/icons-vue'
 import http from '../api/http'
+import { useECharts } from '../composables/useECharts'
+import {
+  buildThreeModelMetricsRows,
+  formatDateTime,
+  getModelTagType,
+  isStGruActualModel
+} from '../utils/metrics'
+import PredictMetricsCard from '../components/predict/PredictMetricsCard.vue'
+import PredictHistoryCard from '../components/predict/PredictHistoryCard.vue'
 
 const AUTO_ALERT_KEY = 'utfp_predict_auto_alert'
 
@@ -257,7 +118,8 @@ const historyLoading = ref(false)
 const result = ref(null)
 const historyList = ref([])
 const chartRef = ref(null)
-let chart = null
+
+const { setOption, resize } = useECharts(chartRef)
 
 const form = reactive({
   stationId: null,
@@ -280,10 +142,7 @@ const stationMap = computed(() => {
   return m
 })
 
-const isStGruActual = computed(() => {
-  if (!result.value || result.value.fallback) return false
-  return String(result.value.stGruModelUsed || '').toUpperCase() === 'ST_GRU'
-})
+const isStGruActual = computed(() => isStGruActualModel(result.value))
 
 const primaryModelName = computed(() => {
   if (!result.value) return '-'
@@ -339,123 +198,7 @@ const runtimeState = computed(() => {
   }
 })
 
-function parseMetricNum(v) {
-  if (v === null || v === undefined || v === '') return Number.NaN
-  const n = Number(v)
-  return Number.isFinite(n) ? n : Number.NaN
-}
-
-const metricsRows = computed(() => {
-  if (!result.value) return []
-  const mStGru = result.value.stGru?.metrics || {}
-  const mMlp = result.value.mlpNn?.metrics || {}
-  const mEwma = result.value.ewma?.metrics || {}
-  const stGruIsReal = isStGruActual.value
-
-  const evaluate = (stVal, mlpVal, ewmaVal) => {
-    const allCandidates = [
-      { key: 'ST_GRU', val: parseMetricNum(stVal) },
-      { key: 'MLP_NN', val: parseMetricNum(mlpVal) },
-      { key: 'EWMA', val: parseMetricNum(ewmaVal) }
-    ].filter((c) => !Number.isNaN(c.val))
-
-    if (!allCandidates.length) {
-      return { bestKeys: [], winner: 'NONE' }
-    }
-
-    const minVal = Math.min(...allCandidates.map((c) => c.val))
-    const bestKeys = allCandidates
-      .filter((c) => Math.abs(c.val - minVal) < 1e-6)
-      .map((c) => c.key)
-
-    // 当 ST_GRU 处于回退或离线降级状态时，避免把复用的回退槽位误判为独立胜出模型
-    const effectiveBest = stGruIsReal
-      ? bestKeys
-      : bestKeys.filter((k) => k !== 'ST_GRU')
-
-    const winnerPool = effectiveBest.length ? effectiveBest : bestKeys
-    const winner = winnerPool.length === 1 ? winnerPool[0] : 'TIE'
-    return { bestKeys, winner }
-  }
-
-  const rows = [
-    {
-      label: 'MAE',
-      tip: '平均绝对误差（Mean Absolute Error）：预测值与实测值绝对偏差的平均值，单位为辆/h，数值越小说明平均偏差越小。',
-      stGruRaw: mStGru.mae,
-      mlpRaw: mMlp.mae,
-      ewmaRaw: mEwma.mae,
-      unit: ''
-    },
-    {
-      label: 'RMSE',
-      tip: '均方根误差（Root Mean Square Error）：对大误差更敏感的平方平均开方指标，单位为辆/h，能突出高峰突变时的稳定性。',
-      stGruRaw: mStGru.rmse,
-      mlpRaw: mMlp.rmse,
-      ewmaRaw: mEwma.rmse,
-      unit: ''
-    },
-    {
-      label: 'MAPE',
-      tip: '平均绝对百分比误差（Mean Absolute Percentage Error）：误差相对于实测流量的百分比，便于跨卡口横向对比精度。',
-      stGruRaw: mStGru.mape,
-      mlpRaw: mMlp.mape,
-      ewmaRaw: mEwma.mape,
-      unit: '%'
-    }
-  ]
-
-  return rows.map((r) => {
-    const { bestKeys, winner } = evaluate(r.stGruRaw, r.mlpRaw, r.ewmaRaw)
-    return {
-      label: r.label,
-      tip: r.tip,
-      stGru: formatMetric(r.stGruRaw),
-      mlp: formatMetric(r.mlpRaw),
-      ewma: formatMetric(r.ewmaRaw),
-      unit: r.unit,
-      bestKeys,
-      winner
-    }
-  })
-})
-
-function winnerTagType(winner) {
-  if (winner === 'ST_GRU') return 'success'
-  if (winner === 'MLP_NN') return 'primary'
-  if (winner === 'EWMA') return 'warning'
-  return 'info'
-}
-
-function winnerTagLabel(winner) {
-  if (winner === 'ST_GRU') return 'ST_GRU'
-  if (winner === 'MLP_NN') return result.value?.fallback ? '启发式' : 'MLP_NN'
-  if (winner === 'EWMA') return 'EWMA'
-  return '持平'
-}
-
-function formatMetric(v) {
-  if (v === null || v === undefined || v === '' || Number.isNaN(Number(v))) return '-'
-  return Number(v).toFixed(2)
-}
-
-function formatTime(val) {
-  if (!val) return '-'
-  return String(val).replace('T', ' ').slice(0, 19)
-}
-
-function modelTagType(name) {
-  const n = String(name || '').toUpperCase()
-  if (n.includes('FALLBACK')) return 'warning'
-  if (n.includes('ST_GRU') || n.includes('GRU')) return 'success'
-  if (n.includes('MLP')) return 'primary'
-  if (n.includes('EWMA')) return 'info'
-  return 'info'
-}
-
-function handleResize() {
-  chart?.resize()
-}
+const metricsRows = computed(() => buildThreeModelMetricsRows(result.value))
 
 function goAlerts(stationId) {
   router.push({ path: '/alerts', query: { stationId } })
@@ -485,7 +228,7 @@ async function runCompare() {
     renderChart(data)
     if (data.fallback) {
       ElMessage.warning('Python 预测服务离线，已降级为本地对比预测（启发式曲线）')
-    } else if (String(data.stGruModelUsed || '').toUpperCase() !== 'ST_GRU') {
+    } else if (!isStGruActualModel(data)) {
       const target = data.stGruModelUsed || 'MLP_NN'
       const alertSuffix = data.alertId ? `，已生成前瞻预警 #${data.alertId}` : ''
       ElMessage.info(`三模型对比预测完成（ST_GRU 回退至 ${target}${alertSuffix}）`)
@@ -506,7 +249,7 @@ async function runCompare() {
 
 async function promptDuplicateCreate(existingId, existingTime) {
   const stName = result.value?.stationName || '当前卡口'
-  const timeText = existingTime ? `（创建时间：${formatTime(existingTime)}）` : ''
+  const timeText = existingTime ? `（创建时间：${formatDateTime(existingTime)}）` : ''
   try {
     await ElMessageBox.confirm(
       `「${stName}」当前已存在待处理的前瞻预警工单 #${existingId}${timeText}。是否仍要继续创建一条新的预警工单？`,
@@ -554,7 +297,6 @@ async function dispatchAlert(forceCreate = false) {
 
 function renderChart(data) {
   if (!chartRef.value) return
-  if (!chart) chart = echarts.init(chartRef.value)
 
   const hist = Array.isArray(data.recentHistory) ? data.recentHistory : []
   const stGruPred = Array.isArray(data.stGru?.predictedSeries) ? data.stGru.predictedSeries : []
@@ -579,7 +321,7 @@ function renderChart(data) {
     ...pred.map((i) => i.flow)
   ]
 
-  const stGruReal = !data.fallback && String(data.stGruModelUsed || '').toUpperCase() === 'ST_GRU'
+  const stGruReal = isStGruActualModel(data)
   const stGruFallbackLabel = data.stGruModelUsed || (data.fallback ? 'MLP_NN_FALLBACK' : 'MLP_NN')
   const stGruLabel = data.fallback
     ? `ST_GRU 槽位 (离线降级: ${stGruFallbackLabel})`
@@ -653,7 +395,7 @@ function renderChart(data) {
     }
   )
 
-  chart.setOption(
+  setOption(
     {
       tooltip: { trigger: 'axis' },
       legend: {
@@ -668,6 +410,7 @@ function renderChart(data) {
     },
     true
   )
+  resize()
 }
 
 function applyQueryStation() {
@@ -689,7 +432,6 @@ watch(
 )
 
 onMounted(async () => {
-  window.addEventListener('resize', handleResize)
   const data = await http.get('/stations')
   stations.value = Array.isArray(data) ? data : []
   loadHistory()
@@ -704,30 +446,9 @@ onMounted(async () => {
     }
   }
 })
-
-onUnmounted(() => {
-  window.removeEventListener('resize', handleResize)
-  chart?.dispose()
-})
 </script>
 
 <style scoped>
 .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .header-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.header-sub { font-size: 12px; color: #64748b; font-weight: 400; }
-.metric-label-cell { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
-.tip-icon { color: #94a3b8; cursor: help; font-size: 14px; }
-.tip-icon:hover { color: #2563eb; }
-.best-val { color: #059669; font-weight: 700; }
-.tie-text { font-size: 12px; color: #64748b; }
-.peak-box { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; font-size: 13px; }
-.m-item {
-  display: flex;
-  justify-content: space-between;
-  padding: 8px 10px;
-  background: #f8fafc;
-  border-radius: 8px;
-}
-.alert-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.dispatch-bar { margin-top: 12px; display: flex; justify-content: flex-end; gap: 10px; }
 </style>
