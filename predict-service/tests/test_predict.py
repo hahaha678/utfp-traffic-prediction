@@ -7,12 +7,23 @@ import sys
 import unittest
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
 SERVICE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SERVICE_ROOT not in sys.path:
     sys.path.insert(0, SERVICE_ROOT)
 
+from sklearn.neural_network import MLPRegressor  # noqa: E402
+
 from main import app  # noqa: E402
+from models.mlp_nn_model import (  # noqa: E402
+    DEFAULT_MLP_CACHE_MAXSIZE,
+    DEFAULT_MLP_CACHE_TTL_SEC,
+    clear_mlp_cache,
+    configure_mlp_cache,
+    get_mlp_cache_stats,
+    predict_neural_network,
+)
 
 HH_MM_RE = re.compile(r"^\d{2}:\d{2}$")
 HEX_16_RE = re.compile(r"\A[0-9a-f]{16}\Z")
@@ -472,6 +483,263 @@ class PredictServiceTest(unittest.TestCase):
         self.assertEqual(status_m, 200)
         self.assertTrue(body_m.get("dl_model_ready"))
         self.assertIn("ST_GRU", body_m.get("supported_models", []))
+
+
+class MlpCacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        configure_mlp_cache(
+            maxsize=DEFAULT_MLP_CACHE_MAXSIZE,
+            ttl_seconds=DEFAULT_MLP_CACHE_TTL_SEC,
+        )
+        clear_mlp_cache()
+
+    def tearDown(self) -> None:
+        configure_mlp_cache(
+            maxsize=DEFAULT_MLP_CACHE_MAXSIZE,
+            ttl_seconds=DEFAULT_MLP_CACHE_TTL_SEC,
+        )
+        clear_mlp_cache()
+
+    @staticmethod
+    def _make_series(count: int = 36) -> Tuple[List[datetime], List[float]]:
+        history = _make_history(count=count, step_minutes=15)
+        timestamps = [datetime.strptime(p["time"], "%Y-%m-%d %H:%M:%S") for p in history]
+        flows = [float(p["flow"]) for p in history]
+        return timestamps, flows
+
+    def test_mlp_cache_hit_skips_refit_and_isolates_copies(self) -> None:
+        timestamps, flows = self._make_series(36)
+        orig_fit = MLPRegressor.fit
+        fit_calls = 0
+
+        def _counting_fit(model_self: MLPRegressor, *args: Any, **kwargs: Any) -> Any:
+            nonlocal fit_calls
+            fit_calls += 1
+            return orig_fit(model_self, *args, **kwargs)
+
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls, \
+             mock.patch.object(MLPRegressor, "fit", autospec=True, side_effect=_counting_fit):
+            preds1, metrics1 = predict_neural_network(
+                timestamps, flows, horizon_steps=6, eval_steps=6, station_id=10
+            )
+            first_fit_calls = fit_calls
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+            self.assertGreaterEqual(first_fit_calls, 1)
+
+            preds2, metrics2 = predict_neural_network(
+                timestamps, flows, horizon_steps=6, eval_steps=6, station_id=10
+            )
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+            self.assertEqual(fit_calls, first_fit_calls)
+            self.assertEqual(preds1, preds2)
+            self.assertEqual(metrics1, metrics2)
+            self.assertIsNot(preds1, preds2)
+            self.assertIsNot(metrics1, metrics2)
+
+            # Mutating returned containers must not pollute cached entry
+            preds1[0] = -999
+            preds1.append(12345)
+            metrics1["mae"] = 999999.0
+            metrics1["injected"] = 1.0
+
+            preds3, metrics3 = predict_neural_network(
+                timestamps, flows, horizon_steps=6, eval_steps=6, station_id=10
+            )
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+            self.assertEqual(fit_calls, first_fit_calls)
+            self.assertEqual(preds3, preds2)
+            self.assertEqual(metrics3, metrics2)
+            self.assertNotIn("injected", metrics3)
+
+        stats = get_mlp_cache_stats()
+        self.assertEqual(stats["size"], 1)
+        self.assertEqual(stats["hits"], 2)
+        self.assertEqual(stats["misses"], 1)
+
+    def test_mlp_cache_key_isolation_across_parameters_and_series(self) -> None:
+        timestamps, flows = self._make_series(36)
+        altered_flows = list(flows)
+        # Same length and same first/last timestamps & endpoints, only an interior flow changes
+        altered_flows[len(altered_flows) // 2] += 42.5
+
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            # 1. Baseline
+            predict_neural_network(timestamps, flows, horizon_steps=6, eval_steps=6, station_id=1)
+            # 2-3. Different station_id
+            predict_neural_network(timestamps, flows, horizon_steps=6, eval_steps=6, station_id=2)
+            predict_neural_network(timestamps, flows, horizon_steps=6, eval_steps=6, station_id=None)
+            # 4. Different horizon_steps
+            predict_neural_network(timestamps, flows, horizon_steps=8, eval_steps=6, station_id=1)
+            # 5-6. Different eval_steps
+            predict_neural_network(timestamps, flows, horizon_steps=6, eval_steps=8, station_id=1)
+            predict_neural_network(timestamps, flows, horizon_steps=6, eval_steps=None, station_id=1)
+            # 7. Altered historical flow value (same length & last timestamp)
+            predict_neural_network(timestamps, altered_flows, horizon_steps=6, eval_steps=6, station_id=1)
+            # 8-9. Different neighbor_flows
+            predict_neural_network(
+                timestamps, flows, horizon_steps=6, eval_steps=6, station_id=1, neighbor_flows=[1000.0, 1100.0]
+            )
+            predict_neural_network(
+                timestamps, flows, horizon_steps=6, eval_steps=6, station_id=1, neighbor_flows=[1000.0, 1250.0]
+            )
+            self.assertEqual(mock_mlp_cls.call_count, 9)
+
+            # Repeating baseline must hit cache
+            predict_neural_network(timestamps, flows, horizon_steps=6, eval_steps=6, station_id=1)
+            self.assertEqual(mock_mlp_cls.call_count, 9)
+
+        stats = get_mlp_cache_stats()
+        self.assertEqual(stats["size"], 9)
+        self.assertEqual(stats["misses"], 9)
+        self.assertEqual(stats["hits"], 1)
+
+    def test_mlp_cache_ttl_expiration_triggers_refit(self) -> None:
+        configure_mlp_cache(maxsize=32, ttl_seconds=10.0)
+        timestamps, flows = self._make_series(36)
+        clock = {"now": 1000.0}
+
+        with mock.patch("models.mlp_nn_model.time.monotonic", side_effect=lambda: clock["now"]), \
+             mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            res1 = predict_neural_network(timestamps, flows, horizon_steps=6, station_id=20)
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+
+            clock["now"] = 1009.9
+            res2 = predict_neural_network(timestamps, flows, horizon_steps=6, station_id=20)
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+            self.assertEqual(res1, res2)
+
+            # Advance to TTL boundary -> expired, must refit
+            clock["now"] = 1010.0
+            res3 = predict_neural_network(timestamps, flows, horizon_steps=6, station_id=20)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+            self.assertEqual(res1, res3)
+
+            # Subsequent call within new TTL hits refreshed entry
+            clock["now"] = 1015.0
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=20)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+
+        stats = get_mlp_cache_stats()
+        self.assertEqual(stats["expirations"], 1)
+        self.assertEqual(stats["size"], 1)
+        self.assertEqual(stats["hits"], 2)
+        self.assertEqual(stats["misses"], 2)
+
+    def test_mlp_cache_lru_bounded_eviction(self) -> None:
+        configure_mlp_cache(maxsize=2, ttl_seconds=60.0)
+        timestamps, flows = self._make_series(36)
+
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            # Fill [A(1), B(2)]
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=1)
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=2)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+            self.assertEqual(get_mlp_cache_stats()["size"], 2)
+
+            # Access A(1) to promote it to MRU -> order becomes [B(2), A(1)]
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=1)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+
+            # Insert C(3) -> evicts LRU B(2), cache holds [A(1), C(3)]
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=3)
+            self.assertEqual(mock_mlp_cls.call_count, 3)
+            stats = get_mlp_cache_stats()
+            self.assertEqual(stats["size"], 2)
+            self.assertEqual(stats["evictions"], 1)
+
+            # A(1) and C(3) remain cached
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=1)
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=3)
+            self.assertEqual(mock_mlp_cls.call_count, 3)
+
+            # B(2) was evicted and must refit, keeping size strictly bounded at 2
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=2)
+            self.assertEqual(mock_mlp_cls.call_count, 4)
+            stats = get_mlp_cache_stats()
+            self.assertEqual(stats["size"], 2)
+            self.assertEqual(stats["evictions"], 2)
+
+    def test_mlp_cache_disabled_and_error_fallback_not_cached(self) -> None:
+        timestamps, flows = self._make_series(36)
+
+        # Disabled via maxsize=0
+        configure_mlp_cache(maxsize=0, ttl_seconds=60.0)
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=30)
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=30)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+            stats = get_mlp_cache_stats()
+            self.assertFalse(stats["enabled"])
+            self.assertEqual(stats["size"], 0)
+
+        # Disabled via ttl_seconds=0
+        configure_mlp_cache(maxsize=16, ttl_seconds=0.0)
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=30)
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=30)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+            self.assertFalse(get_mlp_cache_stats()["enabled"])
+
+        # Fit failure falls back to EWMA without populating cache
+        configure_mlp_cache(maxsize=16, ttl_seconds=60.0)
+        clear_mlp_cache()
+        with mock.patch.object(MLPRegressor, "fit", side_effect=RuntimeError("boom")):
+            fallback_preds, fallback_metrics = predict_neural_network(
+                timestamps, flows, horizon_steps=6, station_id=31
+            )
+            self.assertEqual(len(fallback_preds), 6)
+            self.assertIn("mae", fallback_metrics)
+            self.assertEqual(get_mlp_cache_stats()["size"], 0)
+
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            predict_neural_network(timestamps, flows, horizon_steps=6, station_id=31)
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+            self.assertEqual(get_mlp_cache_stats()["size"], 1)
+
+    def test_http_endpoints_pass_station_id_and_hit_mlp_cache(self) -> None:
+        history = _make_history(count=36, step_minutes=15)
+
+        with mock.patch("models.mlp_nn_model.MLPRegressor", wraps=MLPRegressor) as mock_mlp_cls:
+            s1, b1, _ = _asgi_request(
+                "POST",
+                "/predict/short-term",
+                {"station_id": 77, "model_name": "MLP_NN", "horizon_steps": 6, "history": history},
+            )
+            s2, b2, _ = _asgi_request(
+                "POST",
+                "/predict/short-term",
+                {"station_id": 77, "model_name": "MLP_NN", "horizon_steps": 6, "history": history},
+            )
+            self.assertEqual(s1, 200)
+            self.assertEqual(s2, 200)
+            self.assertEqual(b1["predicted_series"], b2["predicted_series"])
+            self.assertEqual(b1["metrics"], b2["metrics"])
+            self.assertEqual(mock_mlp_cls.call_count, 1)
+
+            # Different station_id must not collide with station 77
+            s3, _, _ = _asgi_request(
+                "POST",
+                "/predict/short-term",
+                {"station_id": 78, "model_name": "MLP_NN", "horizon_steps": 6, "history": history},
+            )
+            self.assertEqual(s3, 200)
+            self.assertEqual(mock_mlp_cls.call_count, 2)
+
+            # /predict/compare and /predict/compare-models share aligned eval_steps & station_id cache key
+            s4, b4, _ = _asgi_request(
+                "POST",
+                "/predict/compare",
+                {"station_id": 88, "horizon_steps": 6, "history": history},
+            )
+            s5, b5, _ = _asgi_request(
+                "POST",
+                "/predict/compare-models",
+                {"station_id": 88, "horizon_steps": 6, "history": history},
+            )
+            self.assertEqual(s4, 200)
+            self.assertEqual(s5, 200)
+            self.assertEqual(b4["mlp_nn"], b5["mlp_nn"])
+            self.assertEqual(mock_mlp_cls.call_count, 3)
 
 
 if __name__ == "__main__":

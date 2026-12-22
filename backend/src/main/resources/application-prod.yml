@@ -1,0 +1,20 @@
+# 生产环境安全基线配置（通过 SPRING_PROFILES_ACTIVE=prod 激活）
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+utfp:
+  cors:
+    # 生产环境不再默认放行通配符 *，请通过环境变量 CORS_ALLOWED_ORIGINS 配置受信任域名白名单（逗号分隔）
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:https://localhost}
+  init:
+    # 生产环境关闭默认弱口令账号（admin/admin123、dispatcher/123456）自动初始化
+    seed-default-users: false
+  docs:
+    # 生产环境关闭 Swagger / OpenAPI 匿名放行
+    public-enabled: false
+  security:
+    # 生产环境强制校验 JWT_SECRET，禁止空值、过短或默认演示密钥启动
+    reject-default-jwt-secret: true

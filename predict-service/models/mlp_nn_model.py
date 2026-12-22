@@ -1,5 +1,12 @@
-from typing import List, Tuple, Dict, Optional
+from collections import OrderedDict
 from datetime import datetime, timedelta
+import hashlib
+import math
+import os
+import struct
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import warnings
 import numpy as np
 from sklearn.exceptions import ConvergenceWarning
@@ -7,6 +14,202 @@ from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
 from utils.metrics import compute_metrics
 from models.ewma_model import predict_ewma
+
+DEFAULT_MLP_CACHE_MAXSIZE = 256
+DEFAULT_MLP_CACHE_TTL_SEC = 60.0
+
+
+def _parse_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def _parse_env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+        return val if math.isfinite(val) else default
+    except ValueError:
+        return default
+
+
+class _BoundedTTLLRUCache:
+    """线程安全的有界 TTL + LRU 预测结果缓存（仅依赖标准库）。"""
+
+    def __init__(self, maxsize: int = DEFAULT_MLP_CACHE_MAXSIZE, ttl_seconds: float = DEFAULT_MLP_CACHE_TTL_SEC) -> None:
+        self._lock = threading.RLock()
+        self._maxsize = max(0, int(maxsize))
+        self._ttl_seconds = float(ttl_seconds) if math.isfinite(ttl_seconds) else DEFAULT_MLP_CACHE_TTL_SEC
+        self._entries: "OrderedDict[Tuple[Any, ...], Tuple[float, Tuple[List[int], Dict[str, float]]]]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
+        self._expirations = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._maxsize > 0 and self._ttl_seconds > 0.0
+
+    def _purge_expired_locked(self, now: float) -> None:
+        expired_keys = [
+            k for k, (created_at, _) in self._entries.items()
+            if (now - created_at) >= self._ttl_seconds
+        ]
+        for k in expired_keys:
+            del self._entries[k]
+            self._expirations += 1
+
+    def get(self, key: Tuple[Any, ...]) -> Optional[Tuple[List[int], Dict[str, float]]]:
+        with self._lock:
+            if not self.enabled:
+                return None
+            entry = self._entries.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            created_at, (preds, metrics) = entry
+            now = time.monotonic()
+            if (now - created_at) >= self._ttl_seconds:
+                del self._entries[key]
+                self._expirations += 1
+                self._misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self._hits += 1
+            return list(preds), dict(metrics)
+
+    def put(self, key: Tuple[Any, ...], value: Tuple[List[int], Dict[str, float]]) -> None:
+        preds, metrics = value
+        stored_value = (list(preds), dict(metrics))
+        with self._lock:
+            if not self.enabled:
+                return
+            now = time.monotonic()
+            if key in self._entries:
+                self._entries[key] = (now, stored_value)
+                self._entries.move_to_end(key)
+                return
+            if len(self._entries) >= self._maxsize:
+                self._purge_expired_locked(now)
+            while len(self._entries) >= self._maxsize:
+                self._entries.popitem(last=False)
+                self._evictions += 1
+            self._entries[key] = (now, stored_value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+            self._evictions = 0
+            self._expirations = 0
+
+    def configure(self, maxsize: Optional[int] = None, ttl_seconds: Optional[float] = None) -> None:
+        with self._lock:
+            if maxsize is not None:
+                self._maxsize = max(0, int(maxsize))
+            if ttl_seconds is not None and math.isfinite(ttl_seconds):
+                self._ttl_seconds = float(ttl_seconds)
+            if not self.enabled:
+                self._entries.clear()
+            else:
+                while len(self._entries) > self._maxsize:
+                    self._entries.popitem(last=False)
+                    self._evictions += 1
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "maxsize": self._maxsize,
+                "ttl_seconds": self._ttl_seconds,
+                "enabled": self.enabled,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "expirations": self._expirations,
+            }
+
+
+_MLP_CACHE = _BoundedTTLLRUCache(
+    maxsize=_parse_env_int("MLP_CACHE_MAXSIZE", DEFAULT_MLP_CACHE_MAXSIZE),
+    ttl_seconds=_parse_env_float("MLP_CACHE_TTL_SEC", DEFAULT_MLP_CACHE_TTL_SEC),
+)
+
+
+def clear_mlp_cache() -> None:
+    """清空 MLP 预测结果缓存并重置统计计数（供测试与运维使用）。"""
+    _MLP_CACHE.clear()
+
+
+def get_mlp_cache_stats() -> Dict[str, Any]:
+    """返回 MLP 预测结果缓存当前容量与命中统计快照。"""
+    return _MLP_CACHE.stats()
+
+
+def configure_mlp_cache(
+    maxsize: Optional[int] = None,
+    ttl_seconds: Optional[float] = None,
+) -> None:
+    """动态调整 MLP 预测结果缓存上限与 TTL（设为 <= 0 可禁用缓存）。"""
+    _MLP_CACHE.configure(maxsize=maxsize, ttl_seconds=ttl_seconds)
+
+
+def _update_hash_with_floats(hasher: "hashlib._Hash", values: List[float]) -> None:
+    hasher.update(struct.pack("<Q", len(values)))
+    for v in values:
+        fv = float(v)
+        if math.isnan(fv):
+            hasher.update(b"N")
+        else:
+            hasher.update(b"F")
+            hasher.update(struct.pack("<d", 0.0 if fv == 0.0 else fv))
+
+
+def _build_cache_key(
+    timestamps: List[datetime],
+    flows: List[float],
+    horizon_steps: int,
+    window_size: int,
+    neighbor_flows: Optional[List[float]],
+    eval_steps: Optional[int],
+    station_id: Optional[int],
+) -> Tuple[Any, ...]:
+    hasher = hashlib.blake2b(digest_size=16)
+    hasher.update(b"ts:")
+    hasher.update(struct.pack("<Q", len(timestamps)))
+    for dt in timestamps:
+        hasher.update(dt.isoformat().encode("ascii"))
+        hasher.update(b"\x00")
+
+    hasher.update(b"|fl:")
+    _update_hash_with_floats(hasher, flows)
+
+    if neighbor_flows is None:
+        hasher.update(b"|nb:none")
+    else:
+        hasher.update(b"|nb:")
+        _update_hash_with_floats(hasher, neighbor_flows)
+
+    first_ts = timestamps[0].isoformat() if timestamps else ""
+    last_ts = timestamps[-1].isoformat() if timestamps else ""
+    return (
+        station_id,
+        len(flows),
+        first_ts,
+        last_ts,
+        horizon_steps,
+        window_size,
+        eval_steps,
+        hasher.digest(),
+    )
 
 
 def _time_features(dt: datetime) -> List[float]:
@@ -59,6 +262,7 @@ def predict_neural_network(
     window_size: int = 8,
     neighbor_flows: Optional[List[float]] = None,
     eval_steps: Optional[int] = None,
+    station_id: Optional[int] = None,
 ) -> Tuple[List[int], Dict[str, float]]:
     """
     轻量时序神经网络预测模型（滑动窗口特征 + 周期时间编码 + 可选空间邻站融合 + MLP 神经网络）
@@ -67,11 +271,27 @@ def predict_neural_network(
       1) 与 history 等长：逐时间步对齐写入 MLP 输入特征列，并在递归预测中延续末值/均值
       2) 非等长快照列表：计算同区邻站均值与相对压力比，融入 MLP 特征并对预测结果做有界温和修正
     - 样本不足或异常时自动回退至 EWMA
+    - 对正常完成的 MLP 预测结果启用有界 TTL + LRU 缓存，避免短时间窗口内重复拟合
     """
     n = len(flows)
     arr = _sanitize_series(flows, default_fill=500.0)
     if n < max(24, window_size + 8):
         return predict_ewma(arr.tolist(), horizon_steps)
+
+    cache_key: Optional[Tuple[Any, ...]] = None
+    if _MLP_CACHE.enabled:
+        cache_key = _build_cache_key(
+            timestamps=timestamps,
+            flows=flows,
+            horizon_steps=horizon_steps,
+            window_size=window_size,
+            neighbor_flows=neighbor_flows,
+            eval_steps=eval_steps,
+            station_id=station_id,
+        )
+        cached = _MLP_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     min_floor = 0.0 if float(np.max(arr)) < 50.0 else 50.0
     max_upper = max(float(np.max(arr)) * 1.45, float(np.max(arr)) + 50.0)
@@ -187,5 +407,8 @@ def predict_neural_network(
         cur_window = cur_window[1:] + [nxt]
         if spatial_mode == "aligned" and aligned_nb is not None:
             nb_window = nb_window[1:] + [carry_nb]
+
+    if cache_key is not None:
+        _MLP_CACHE.put(cache_key, (preds, metrics))
 
     return preds, metrics

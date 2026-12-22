@@ -219,6 +219,7 @@ def predict_short_term(req: PredictRequest):
             flows,
             req.horizon_steps,
             neighbor_flows=req.neighbor_flows,
+            station_id=req.station_id,
         )
         model_used = "MLP_NN"
 
@@ -252,6 +253,7 @@ def predict_compare(req: CompareRequest):
         req.horizon_steps,
         neighbor_flows=req.neighbor_flows,
         eval_steps=eval_steps,
+        station_id=req.station_id,
     )
     ewma_vals, ewma_metrics = predict_ewma(
         flows,
@@ -300,6 +302,7 @@ def predict_compare_models(req: CompareRequest):
         req.horizon_steps,
         neighbor_flows=req.neighbor_flows,
         eval_steps=eval_steps,
+        station_id=req.station_id,
     )
     ewma_vals, ewma_metrics = predict_ewma(
         flows,
