@@ -1,0 +1,4 @@
+dist/
+node_modules/
+src/assets/geo/jinan.json
+package-lock.json
