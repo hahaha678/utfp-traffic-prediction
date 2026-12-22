@@ -1,5 +1,7 @@
 package com.utfp.traffic.infra;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.utfp.traffic.client.DeepSeekClient;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.config.ThreadPoolConfig;
@@ -7,7 +9,14 @@ import com.utfp.traffic.controller.SystemStatusController;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
+import com.utfp.traffic.service.ObservabilityService;
 import com.utfp.traffic.service.TrafficIngestService;
+import com.utfp.traffic.vo.system.HttpMetricsVO;
+import com.utfp.traffic.vo.system.IngestMetricsVO;
+import com.utfp.traffic.vo.system.JvmMetricsVO;
+import com.utfp.traffic.vo.system.MiddlewareStatusVO;
+import com.utfp.traffic.vo.system.ObservabilityVO;
+import com.utfp.traffic.vo.system.ThreadPoolMetricsVO;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
 import io.micrometer.core.instrument.FunctionCounter;
@@ -236,7 +245,6 @@ class UtfpMetricsBinderTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void systemObservabilityEndpointMatchesSharedContract() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         Timer fastTimer = Timer.builder("http.server.requests")
@@ -255,7 +263,7 @@ class UtfpMetricsBinderTest {
         CircuitBreakerRegistry cbRegistry = CircuitBreakerRegistry.ofDefaults();
         RateLimiterRegistry rlRegistry = RateLimiterRegistry.ofDefaults();
 
-        SystemStatusController controller = new SystemStatusController(
+        ObservabilityService observabilityService = new ObservabilityService(
                 cacheAndLockService,
                 alertEventBus,
                 deepSeekClient,
@@ -270,84 +278,86 @@ class UtfpMetricsBinderTest {
                 meterRegistry,
                 500L
         );
+        SystemStatusController controller = new SystemStatusController(observabilityService);
 
         MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, "a1b2c3d4e5f60718");
-        ApiResponse<Map<String, Object>> response = controller.observability();
+        ApiResponse<ObservabilityVO> response = controller.observability();
 
         assertEquals(200, response.getCode());
         assertEquals("a1b2c3d4e5f60718", response.getTraceId());
 
-        Map<String, Object> data = response.getData();
+        ObservabilityVO data = response.getData();
         assertNotNull(data);
-        assertEquals("a1b2c3d4e5f60718", data.get("traceId"));
-        assertNotNull(data.get("timestamp"));
+        assertEquals("a1b2c3d4e5f60718", data.traceId());
+        assertNotNull(data.timestamp());
 
         // 1. jvm
-        Map<String, Object> jvm = (Map<String, Object>) data.get("jvm");
+        JvmMetricsVO jvm = data.jvm();
         assertNotNull(jvm);
-        assertTrue(((Number) jvm.get("heapUsedMb")).doubleValue() > 0.0);
-        assertTrue(((Number) jvm.get("heapMaxMb")).doubleValue() > 0.0);
-        assertTrue(((Number) jvm.get("heapUsagePercent")).doubleValue() >= 0.0);
-        assertTrue(((Number) jvm.get("nonHeapUsedMb")).doubleValue() >= 0.0);
-        assertTrue(((Number) jvm.get("uptimeSeconds")).longValue() >= 0L);
-        assertTrue(((Number) jvm.get("availableProcessors")).intValue() >= 1);
-        assertTrue(((Number) jvm.get("systemCpuLoadPercent")).doubleValue() >= 0.0);
-        assertTrue(((Number) jvm.get("processCpuLoadPercent")).doubleValue() >= 0.0);
-        assertTrue(((Number) jvm.get("gcCount")).longValue() >= 0L);
-        assertTrue(((Number) jvm.get("gcTimeMs")).longValue() >= 0L);
+        assertTrue(jvm.heapUsedMb() > 0.0);
+        assertTrue(jvm.heapMaxMb() > 0.0);
+        assertTrue(jvm.heapUsagePercent() >= 0.0);
+        assertTrue(jvm.nonHeapUsedMb() >= 0.0);
+        assertTrue(jvm.uptimeSeconds() >= 0L);
+        assertTrue(jvm.availableProcessors() >= 1);
+        assertTrue(jvm.systemCpuLoadPercent() >= 0.0);
+        assertTrue(jvm.processCpuLoadPercent() >= 0.0);
+        assertTrue(jvm.gcCount() >= 0L);
+        assertTrue(jvm.gcTimeMs() >= 0L);
 
         // 2. http
-        Map<String, Object> http = (Map<String, Object>) data.get("http");
+        HttpMetricsVO http = data.http();
         assertNotNull(http);
-        assertEquals(2L, http.get("totalRequests"));
-        assertEquals(20.0, ((Number) http.get("avgLatencyMs")).doubleValue(), 0.01);
-        assertEquals(30.0, ((Number) http.get("maxLatencyMs")).doubleValue(), 0.01);
-        assertEquals(500L, http.get("slowRequestThresholdMs"));
-        assertEquals(1L, http.get("slowRequestTotal"));
+        assertEquals(2L, http.totalRequests());
+        assertEquals(20.0, http.avgLatencyMs(), 0.01);
+        assertEquals(30.0, http.maxLatencyMs(), 0.01);
+        assertEquals(500L, http.slowRequestThresholdMs());
+        assertEquals(1L, http.slowRequestTotal());
 
         // 3. middleware + threadPools
-        Map<String, Object> middleware = (Map<String, Object>) data.get("middleware");
+        MiddlewareStatusVO middleware = data.middleware();
         assertNotNull(middleware);
-        assertTrue(middleware.containsKey("aiEngine"));
-        assertEquals(false, middleware.get("aiConfigured"));
-        assertEquals("CAFFEINE_FALLBACK", middleware.get("cacheMode"));
-        assertEquals(false, middleware.get("redisOnline"));
-        assertEquals("LOCAL_ASYNC + WEBSOCKET", middleware.get("eventBusMode"));
-        assertEquals(0L, middleware.get("eventsPublished"));
-        assertTrue(middleware.containsKey("circuitBreakers"));
-        assertTrue(middleware.containsKey("deepseekRateLimitAvailable"));
-        assertTrue(middleware.containsKey("cacheMetrics"));
+        assertNotNull(middleware.aiEngine());
+        assertFalse(middleware.aiConfigured());
+        assertEquals("CAFFEINE_FALLBACK", middleware.cacheMode());
+        assertFalse(middleware.redisOnline());
+        assertEquals("LOCAL_ASYNC + WEBSOCKET", middleware.eventBusMode());
+        assertEquals(0L, middleware.eventsPublished());
+        assertNotNull(middleware.circuitBreakers());
+        assertEquals("CLOSED", middleware.circuitBreakers().pythonPredict());
+        assertEquals("CLOSED", middleware.circuitBreakers().deepseekAi());
+        assertTrue(middleware.deepseekRateLimitAvailable() >= 0);
+        assertNotNull(middleware.cacheMetrics());
 
-        Map<String, Object> threadPools = (Map<String, Object>) middleware.get("threadPools");
+        Map<String, ThreadPoolMetricsVO> threadPools = middleware.threadPools();
         assertNotNull(threadPools);
         assertEquals(4, threadPools.size());
-        Map<String, Object> aiPool = (Map<String, Object>) threadPools.get(ThreadPoolConfig.AI_SSE_EXECUTOR);
+        ThreadPoolMetricsVO aiPool = threadPools.get(ThreadPoolConfig.AI_SSE_EXECUTOR);
         assertNotNull(aiPool);
-        assertEquals(0, aiPool.get("active"));
-        assertEquals(0, aiPool.get("activeCount"));
-        assertEquals(4, aiPool.get("corePoolSize"));
-        assertEquals(12, aiPool.get("maxPoolSize"));
-        assertEquals(32, aiPool.get("queueCapacity"));
-        assertTrue(aiPool.containsKey("poolSize"));
-        assertTrue(aiPool.containsKey("queueSize"));
-        assertTrue(aiPool.containsKey("completedTaskCount"));
+        assertEquals(0, aiPool.active());
+        assertEquals(0, aiPool.activeCount());
+        assertEquals(4, aiPool.corePoolSize());
+        assertEquals(12, aiPool.maxPoolSize());
+        assertEquals(32, aiPool.queueCapacity());
+        assertTrue(aiPool.poolSize() >= 0);
+        assertTrue(aiPool.queueSize() >= 0);
+        assertTrue(aiPool.completedTaskCount() >= 0L);
 
         // 4. ingest
-        Map<String, Object> ingest = (Map<String, Object>) data.get("ingest");
+        IngestMetricsVO ingest = data.ingest();
         assertNotNull(ingest);
-        assertEquals(0, ingest.get("queueSize"));
-        assertEquals(5000, ingest.get("queueCapacity"));
-        assertEquals(5000, ingest.get("availablePermits"));
-        assertEquals(0L, ingest.get("acceptedCount"));
-        assertEquals(0L, ingest.get("flushedCount"));
-        assertEquals(0L, ingest.get("deduplicatedCount"));
-        assertEquals(0L, ingest.get("failedCount"));
-        assertEquals(0L, ingest.get("rejectedCount"));
-        assertEquals(0L, ingest.get("batchFlushes"));
+        assertEquals(0, ingest.queueSize());
+        assertEquals(5000, ingest.queueCapacity());
+        assertEquals(5000, ingest.availablePermits());
+        assertEquals(0L, ingest.acceptedCount());
+        assertEquals(0L, ingest.flushedCount());
+        assertEquals(0L, ingest.deduplicatedCount());
+        assertEquals(0L, ingest.failedCount());
+        assertEquals(0L, ingest.rejectedCount());
+        assertEquals(0L, ingest.batchFlushes());
 
         // 5. slowRequests (S11 确认无 queryString)
-        List<SlowRequestTracker.SlowRequestRecord> slowRequests =
-                (List<SlowRequestTracker.SlowRequestRecord>) data.get("slowRequests");
+        List<SlowRequestTracker.SlowRequestRecord> slowRequests = data.slowRequests();
         assertNotNull(slowRequests);
         assertEquals(1, slowRequests.size());
         assertEquals("1122334455667788", slowRequests.get(0).traceId());
@@ -357,12 +367,29 @@ class UtfpMetricsBinderTest {
         assertEquals(612L, slowRequests.get(0).elapsedMs());
         assertNotNull(slowRequests.get(0).timestamp());
 
-        // 6. 验证旧 5 参兼容构造器仍可安全运行
-        SystemStatusController legacyController = new SystemStatusController(
-                cacheAndLockService, alertEventBus, deepSeekClient, cbRegistry, rlRegistry);
-        ApiResponse<Map<String, Object>> legacyResp = legacyController.observability();
-        assertEquals(200, legacyResp.getCode());
-        assertNotNull(legacyResp.getData().get("ingest"));
+        // 6. 验证 JSON 字段契约与前端 SystemMonitorDrawer.vue 100% 兼容
+        JsonNode root = new ObjectMapper().valueToTree(data);
+        assertEquals("a1b2c3d4e5f60718", root.path("traceId").asText());
+        assertTrue(root.path("jvm").has("heapUsedMb"));
+        assertTrue(root.path("jvm").has("heapUsagePercent"));
+        assertTrue(root.path("http").has("slowRequestThresholdMs"));
+        assertEquals("CLOSED", root.path("middleware").path("circuitBreakers").path("pythonPredict").asText());
+        assertTrue(root.path("middleware").path("cacheMetrics").has("singleFlightCoalesced"));
+        assertEquals(32, root.path("middleware").path("threadPools")
+                .path(ThreadPoolConfig.AI_SSE_EXECUTOR).path("queueCapacity").asInt());
+        assertEquals(5000, root.path("ingest").path("queueCapacity").asInt());
+
+        // 7. 验证可选依赖为空时仍可安全降级返回默认快照
+        ObservabilityService minimalService = new ObservabilityService(
+                cacheAndLockService, alertEventBus, deepSeekClient, cbRegistry, rlRegistry,
+                null, null, null, null, null, null, null, 500L);
+        SystemStatusController minimalController = new SystemStatusController(minimalService);
+        ApiResponse<ObservabilityVO> minimalResp = minimalController.observability();
+        assertEquals(200, minimalResp.getCode());
+        assertNotNull(minimalResp.getData().ingest());
+        assertEquals(5000, minimalResp.getData().ingest().queueCapacity());
+        assertTrue(minimalResp.getData().middleware().threadPools().isEmpty());
+        assertTrue(minimalResp.getData().slowRequests().isEmpty());
     }
 
     private static Object defaultPrimitiveReturn(Class<?> returnType) {

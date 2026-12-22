@@ -1,7 +1,7 @@
 package com.utfp.traffic.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.utfp.traffic.controller.DashboardController;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.utfp.traffic.controller.StationController;
 import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
@@ -195,11 +195,7 @@ public class TrafficSimulatorService {
 
             if (stations != null) {
                 for (RoadStation station : stations) {
-                    TrafficRecord latest = recordMapper.selectOne(
-                            new LambdaQueryWrapper<TrafficRecord>()
-                                    .eq(TrafficRecord::getStationId, station.getId())
-                                    .orderByDesc(TrafficRecord::getRecordTime)
-                                    .last("LIMIT 1"));
+                    TrafficRecord latest = findLatestRecordByStation(station.getId());
 
                     LocalDateTime nextTime = computeNextRecordTime(latest);
                     int flowThreshold = (station.getFlowThreshold() != null && station.getFlowThreshold() > 0)
@@ -459,9 +455,9 @@ public class TrafficSimulatorService {
 
     private void evictDashboardCaches() {
         cacheAndLockService.evictCache(
-                DashboardController.CACHE_KEY_SUMMARY,
-                DashboardController.CACHE_KEY_MAP_STATIONS,
-                DashboardController.CACHE_KEY_DISTRICT_RANKING);
+                DashboardService.CACHE_KEY_SUMMARY,
+                DashboardService.CACHE_KEY_MAP_STATIONS,
+                DashboardService.CACHE_KEY_DISTRICT_RANKING);
     }
 
     private String resolveLastVirtualTime() {
@@ -471,11 +467,26 @@ public class TrafficSimulatorService {
         return queryLatestDbRecordTime();
     }
 
-    private String queryLatestDbRecordTime() {
-        TrafficRecord latest = recordMapper.selectOne(
+    private TrafficRecord findLatestRecordByStation(Long stationId) {
+        Page<TrafficRecord> page = recordMapper.selectPage(
+                Page.of(1, 1, false),
                 new LambdaQueryWrapper<TrafficRecord>()
-                        .orderByDesc(TrafficRecord::getRecordTime)
-                        .last("LIMIT 1"));
+                        .eq(TrafficRecord::getStationId, stationId)
+                        .orderByDesc(TrafficRecord::getRecordTime));
+        if (page == null || page.getRecords() == null || page.getRecords().isEmpty()) {
+            return null;
+        }
+        return page.getRecords().get(0);
+    }
+
+    private String queryLatestDbRecordTime() {
+        Page<TrafficRecord> page = recordMapper.selectPage(
+                Page.of(1, 1, false),
+                new LambdaQueryWrapper<TrafficRecord>()
+                        .orderByDesc(TrafficRecord::getRecordTime));
+        TrafficRecord latest = (page != null && page.getRecords() != null && !page.getRecords().isEmpty())
+                ? page.getRecords().get(0)
+                : null;
         if (latest != null && latest.getRecordTime() != null) {
             return latest.getRecordTime().format(DT_FMT);
         }

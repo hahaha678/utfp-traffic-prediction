@@ -1,5 +1,6 @@
 package com.utfp.traffic.service;
 
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.utfp.traffic.controller.DashboardController;
 import com.utfp.traffic.controller.StationController;
 import com.utfp.traffic.entity.CongestionAlert;
@@ -83,7 +84,7 @@ class TrafficSimulatorServiceTest {
 
         TrafficRecord latestS1 = record(100L, 1L, LocalDateTime.of(2026, 12, 20, 8, 0, 0), 1300);
         // s2 无历史记录时应按当前时刻向下对齐 15 分钟整点
-        when(recordMapper.selectOne(any())).thenReturn(latestS1, (TrafficRecord) null);
+        when(recordMapper.selectPage(any(), any())).thenReturn(pageOf(latestS1), pageOf());
 
         AtomicLong idSeq = new AtomicLong(1000L);
         when(recordMapper.insert(any(TrafficRecord.class))).thenAnswer(inv -> {
@@ -134,7 +135,7 @@ class TrafficSimulatorServiceTest {
         // 08:15 早高峰 + 高基线流量，确保两站均判定为拥堵 (congestionLevel == 2)
         TrafficRecord latestS1 = record(10L, 1L, LocalDateTime.of(2026, 12, 20, 8, 0, 0), 1450);
         TrafficRecord latestS2 = record(11L, 2L, LocalDateTime.of(2026, 12, 20, 8, 0, 0), 1450);
-        when(recordMapper.selectOne(any())).thenReturn(latestS1, latestS2);
+        when(recordMapper.selectPage(any(), any())).thenReturn(pageOf(latestS1), pageOf(latestS2));
 
         AtomicLong recId = new AtomicLong(2000L);
         when(recordMapper.insert(any(TrafficRecord.class))).thenAnswer(inv -> {
@@ -190,9 +191,9 @@ class TrafficSimulatorServiceTest {
 
         RoadStation s1 = station(1L, "经十路泉城广场卡口", 1200, "25.00");
         when(stationMapper.selectList(any())).thenReturn(List.of(s1));
-        when(recordMapper.selectOne(any())).thenReturn(
-                record(1L, 1L, LocalDateTime.of(2026, 12, 20, 8, 0, 0), 900),
-                record(2L, 1L, LocalDateTime.of(2026, 12, 20, 8, 15, 0), 950));
+        when(recordMapper.selectPage(any(), any())).thenReturn(
+                pageOf(record(1L, 1L, LocalDateTime.of(2026, 12, 20, 8, 0, 0), 900)),
+                pageOf(record(2L, 1L, LocalDateTime.of(2026, 12, 20, 8, 15, 0), 950)));
         AtomicLong recId = new AtomicLong(3000L);
         when(recordMapper.insert(any(TrafficRecord.class))).thenAnswer(inv -> {
             TrafficRecord rec = inv.getArgument(0);
@@ -229,7 +230,8 @@ class TrafficSimulatorServiceTest {
         TrafficRecord seedLatest = record(50L, 1L, LocalDateTime.of(2026, 12, 20, 8, 0, 0), 1450);
         TrafficRecord simTick1 = record(9001L, 1L, LocalDateTime.of(2026, 12, 20, 8, 15, 0), 1480);
         // 第1次查询(start查状态) -> seedLatest；第2次(tick1) -> seedLatest；第3次(tick2) -> simTick1；第4次(reset后查库) -> seedLatest
-        when(recordMapper.selectOne(any())).thenReturn(seedLatest, seedLatest, simTick1, seedLatest);
+        when(recordMapper.selectPage(any(), any())).thenReturn(
+                pageOf(seedLatest), pageOf(seedLatest), pageOf(simTick1), pageOf(seedLatest));
 
         AtomicLong recId = new AtomicLong(9000L);
         when(recordMapper.insert(any(TrafficRecord.class))).thenAnswer(inv -> {
@@ -393,6 +395,12 @@ class TrafficSimulatorServiceTest {
         s.setSpeedThreshold(new BigDecimal(speedThreshold));
         s.setStatus(1);
         return s;
+    }
+
+    private Page<TrafficRecord> pageOf(TrafficRecord... records) {
+        Page<TrafficRecord> page = Page.of(1, 1, false);
+        page.setRecords(List.of(records));
+        return page;
     }
 
     private TrafficRecord record(Long id, Long stationId, LocalDateTime time, int flowCount) {
