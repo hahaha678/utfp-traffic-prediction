@@ -39,6 +39,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElNotification } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
+import { AUTH_EXPIRED_EVENT } from '../api/http'
 import { createAlertWsClient } from '../utils/wsClient'
 
 const route = useRoute()
@@ -69,7 +70,12 @@ async function onLogout() {
   router.push('/login')
 }
 
+function handleAuthExpired() {
+  wsClient?.disconnect()
+}
+
 onMounted(() => {
+  window.addEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
   wsClient = createAlertWsClient({
     onStatusChange: (ok) => {
       wsConnected.value = ok
@@ -91,6 +97,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired)
   wsClient?.disconnect()
 })
 </script>
