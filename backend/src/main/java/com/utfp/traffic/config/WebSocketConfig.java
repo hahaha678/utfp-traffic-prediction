@@ -9,6 +9,7 @@ import com.utfp.traffic.security.JwtUtil;
 import io.jsonwebtoken.Claims;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.Message;
@@ -36,22 +37,32 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final CacheAndLockService cacheAndLockService;
     private final SysUserMapper userMapper;
     private final UserAuthCacheService userAuthCacheService;
+    private final List<String> allowedOriginPatterns;
 
     public WebSocketConfig(JwtUtil jwtUtil,
                            CacheAndLockService cacheAndLockService,
                            ObjectProvider<SysUserMapper> userMapperProvider) {
-        this(jwtUtil, cacheAndLockService, userMapperProvider, null);
+        this(jwtUtil, cacheAndLockService, userMapperProvider, null, SecurityConfig.DEFAULT_ALLOWED_ORIGINS);
+    }
+
+    public WebSocketConfig(JwtUtil jwtUtil,
+                           CacheAndLockService cacheAndLockService,
+                           ObjectProvider<SysUserMapper> userMapperProvider,
+                           ObjectProvider<UserAuthCacheService> userAuthCacheProvider) {
+        this(jwtUtil, cacheAndLockService, userMapperProvider, userAuthCacheProvider, SecurityConfig.DEFAULT_ALLOWED_ORIGINS);
     }
 
     @Autowired
     public WebSocketConfig(JwtUtil jwtUtil,
                            CacheAndLockService cacheAndLockService,
                            ObjectProvider<SysUserMapper> userMapperProvider,
-                           ObjectProvider<UserAuthCacheService> userAuthCacheProvider) {
+                           ObjectProvider<UserAuthCacheService> userAuthCacheProvider,
+                           @Value("${utfp.cors.allowed-origins:*}") String allowedOrigins) {
         this.jwtUtil = jwtUtil;
         this.cacheAndLockService = cacheAndLockService;
         this.userMapper = userMapperProvider != null ? userMapperProvider.getIfAvailable() : null;
         this.userAuthCacheService = userAuthCacheProvider != null ? userAuthCacheProvider.getIfAvailable() : null;
+        this.allowedOriginPatterns = SecurityConfig.parseAllowedOrigins(allowedOrigins);
     }
 
     public static final long HEARTBEAT_INTERVAL_MS = 10_000L;
@@ -79,7 +90,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         registry.addEndpoint("/ws")
-                .setAllowedOriginPatterns("*");
+                .setAllowedOriginPatterns(allowedOriginPatterns.toArray(String[]::new));
     }
 
     @Override

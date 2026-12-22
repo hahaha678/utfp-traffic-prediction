@@ -77,4 +77,24 @@ class DataInitializerTest {
         assertEquals("admin", updatedCaptor.getValue().getUsername());
         assertEquals("$2a$10$repairedAdmin", updatedCaptor.getValue().getPasswordHash());
     }
+
+    @Test
+    void skipsSeedingDefaultUsersWhenDisabled() {
+        DataInitializer initializer = new DataInitializer(userMapper, passwordEncoder, false);
+        initializer.run();
+
+        verifyNoInteractions(userMapper, passwordEncoder);
+    }
+
+    @Test
+    void createsDefaultUsersWhenSeedDefaultUsersExplicitlyEnabled() {
+        when(userMapper.selectOne(any())).thenReturn(null);
+        when(passwordEncoder.encode("admin123")).thenReturn("$2a$10$encodedAdmin");
+        when(passwordEncoder.encode("123456")).thenReturn("$2a$10$encodedDispatcher");
+
+        DataInitializer initializer = new DataInitializer(userMapper, passwordEncoder, true);
+        initializer.run();
+
+        verify(userMapper, times(2)).insert(any(SysUser.class));
+    }
 }
