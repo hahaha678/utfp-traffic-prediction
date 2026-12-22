@@ -60,12 +60,29 @@ class PythonPredictClientTest {
         }
         assertNotEquals(mlpFlows, ewmaFlows, "Fallback MLP and EWMA series should be distinct");
 
-        assertTrue(result.mlpNn().mae() > 0);
+        assertTrue(result.mlpNn().mae() >= 0);
         assertTrue(result.mlpNn().rmse() >= result.mlpNn().mae());
-        assertTrue(result.mlpNn().mape() > 0);
-        assertTrue(result.ewma().mae() > 0);
+        assertTrue(result.mlpNn().mape() >= 0);
+        assertTrue(result.ewma().mae() >= 0);
         assertTrue(result.ewma().rmse() >= result.ewma().mae());
-        assertTrue(result.ewma().mape() > 0);
+        assertTrue(result.ewma().mape() >= 0);
+    }
+
+    @Test
+    void fallbackHeuristicMetricsUseRealBacktestInsteadOfFixedEwmaRatio() {
+        PythonPredictClient client = new PythonPredictClient("http://127.0.0.1:19999", 500, objectMapper);
+        // 构造纯线性增长序列：EWMA 趋势模型在无周期噪声下几乎零误差，而带周期项的启发式降级曲线会产生真实回测误差
+        List<Map<String, Object>> linearHistory = new ArrayList<>();
+        LocalDateTime t = LocalDateTime.of(2026, 12, 20, 8, 0, 0);
+        for (int i = 0; i < 20; i++) {
+            linearHistory.add(Map.of("time", t.plusMinutes(i * 15L).format(FMT), "flow", 800 + i * 25));
+        }
+
+        PythonPredictClient.CompareResult result = client.predictCompare(1L, 6, linearHistory, List.of());
+
+        assertTrue(result.fallback());
+        assertTrue(result.mlpNn().mae() > result.ewma().mae(),
+                "Real backtest should not artificially force fallback heuristic MAE below EWMA MAE");
     }
 
     @Test

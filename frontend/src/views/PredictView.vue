@@ -41,7 +41,7 @@
               </strong>
               <div class="header-tags">
                 <el-tag v-if="result?.fallback" size="small" type="warning" effect="light">
-                  离线降级（Java 本地预测）
+                  离线降级（本地启发式曲线，非 MLP）
                 </el-tag>
                 <el-tag v-else-if="result" size="small" type="success" effect="light">
                   Python 时空服务在线
@@ -79,7 +79,7 @@
                   </div>
                 </template>
               </el-table-column>
-              <el-table-column label="MLP_NN" align="right" min-width="86">
+              <el-table-column :label="result?.fallback ? '启发式降级' : 'MLP_NN'" align="right" min-width="92">
                 <template #default="{ row }">
                   <span :class="{ 'best-val': row.winner === 'MLP_NN' }">
                     {{ row.mlp }}{{ row.unit }}
@@ -101,7 +101,7 @@
                     :type="row.winner === 'MLP_NN' ? 'primary' : 'warning'"
                     effect="light"
                   >
-                    {{ row.winner === 'MLP_NN' ? 'MLP' : 'EWMA' }}
+                    {{ row.winner === 'MLP_NN' ? (result?.fallback ? '启发式' : 'MLP') : 'EWMA' }}
                   </el-tag>
                   <span v-else class="tie-text">持平</span>
                 </template>
@@ -110,7 +110,7 @@
 
             <div class="peak-box">
               <div class="m-item">
-                <span>预测峰值流量 (MLP_NN)</span>
+                <span>{{ result?.fallback ? '预测峰值流量 (启发式降级)' : '预测峰值流量 (MLP_NN)' }}</span>
                 <b>{{ result.peakFlow }} 辆/h</b>
               </div>
               <div class="m-item">
@@ -442,12 +442,14 @@ function renderChart(data) {
     ...ewmaPred.map((i) => i.flow)
   ]
 
+  const primaryLabel = data.fallback ? '本地启发式降级 (非 MLP)' : '轻量神经网络 (MLP_NN)'
+
   chart.setOption(
     {
       tooltip: { trigger: 'axis' },
       legend: {
         top: 6,
-        data: ['历史实测', '轻量神经网络 (MLP_NN)', '指数平滑基线 (EWMA)']
+        data: ['历史实测', primaryLabel, '指数平滑基线 (EWMA)']
       },
       grid: { left: 52, right: 26, top: 48, bottom: 32 },
       xAxis: { type: 'category', data: xLabels, boundaryGap: false },
@@ -462,7 +464,7 @@ function renderChart(data) {
           itemStyle: { color: '#0f172a' }
         },
         {
-          name: '轻量神经网络 (MLP_NN)',
+          name: primaryLabel,
           type: 'line',
           data: mlpSeries,
           smooth: true,

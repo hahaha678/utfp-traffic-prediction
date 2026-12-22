@@ -341,12 +341,67 @@ public class PythonPredictClient {
             }
         }
 
-        double mlpMae = round2(Math.max(12.0, ewma.mae() * 0.82));
-        double mlpRmse = round2(Math.max(mlpMae, ewma.rmse() * 0.84));
-        double mlpMape = round2(Math.max(2.0, ewma.mape() * 0.82));
-        ModelOutput mlp = new ModelOutput(mlpSeries, mlpMae, mlpRmse, mlpMape);
+        // 对本地启发式降级曲线执行真实滚动一步回测，而非固定缩放 EWMA 指标
+        double[] heuristicMetrics = computeHeuristicBacktestMetrics(flows, cursor, neighborFlows, 0.45, 0.15);
+        ModelOutput mlp = new ModelOutput(mlpSeries, heuristicMetrics[0], heuristicMetrics[1], heuristicMetrics[2]);
 
         return new CompareResult(mlp, ewma, true, elapsedMs);
+    }
+
+    private double[] computeHeuristicBacktestMetrics(List<Double> flows,
+                                                     LocalDateTime lastCursor,
+                                                     List<Double> neighborFlows,
+                                                     double alpha,
+                                                     double beta) {
+        if (flows.size() < 3) {
+            return new double[]{0.0, 0.0, 0.0};
+        }
+        boolean hasNeighbors = neighborFlows != null && !neighborFlows.isEmpty();
+        double fixedNeighborAvg = hasNeighbors
+                ? neighborFlows.stream().mapToDouble(Double::doubleValue).average().orElse(0.0)
+                : 0.0;
+
+        double level = flows.get(0);
+        double trend = flows.get(1) - flows.get(0);
+        double absErrSum = 0.0;
+        double sqErrSum = 0.0;
+        double pctErrSum = 0.0;
+        int count = 0;
+        int evalStart = Math.max(2, flows.size() - 16);
+
+        for (int i = 1; i < flows.size(); i++) {
+            double shortMomentum = i >= 4
+                    ? (flows.get(i - 1) - flows.get(i - 4)) / 3.0
+                    : trend;
+            double blendedTrend = 0.65 * trend + 0.35 * shortMomentum;
+            double neighborAvg = hasNeighbors ? fixedNeighborAvg : level;
+            double spatialDelta = (neighborAvg - level) * 0.12 * 0.28;
+
+            LocalDateTime stepTime = lastCursor.minusMinutes((flows.size() - 1L - i) * 15L);
+            double stepPhase = (stepTime.getHour() * 60 + stepTime.getMinute()) / 1440.0 * 2.0 * Math.PI;
+            double seasonalAmp = Math.max(12.0, Math.min(48.0, level * 0.035));
+            double seasonalDelta = seasonalAmp * Math.sin(stepPhase * 2.0);
+
+            double pred = Math.max(50.0, level + 0.76 * blendedTrend + seasonalDelta + spatialDelta);
+            double actual = flows.get(i);
+            if (i >= evalStart) {
+                double err = Math.abs(actual - pred);
+                absErrSum += err;
+                sqErrSum += err * err;
+                pctErrSum += err / Math.max(50.0, actual) * 100.0;
+                count++;
+            }
+            double prev = level;
+            level = alpha * actual + (1 - alpha) * (level + trend);
+            trend = beta * (level - prev) + (1 - beta) * trend;
+        }
+        if (count == 0) {
+            return new double[]{0.0, 0.0, 0.0};
+        }
+        double mae = round2(absErrSum / count);
+        double rmse = round2(Math.sqrt(sqErrSum / count));
+        double mape = round2(pctErrSum / count);
+        return new double[]{mae, rmse, mape};
     }
 
     private ModelOutput computeEwmaModel(int horizonSteps, List<Double> flows, LocalDateTime startCursor) {

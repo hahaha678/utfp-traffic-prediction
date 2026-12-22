@@ -30,7 +30,7 @@ def _resolve_trace_id(raw_trace_id: Optional[str]) -> str:
 
 app = FastAPI(
     title="UTFP Short-term Traffic Prediction Service",
-    description="城市交通流量短时预测微服务（支持轻量时序神经网络 MLP_NN/LSTM 与 EWMA 指数平滑对比）",
+    description="城市交通流量短时预测微服务（支持轻量时序神经网络 MLP_NN 与 EWMA 指数平滑对比；接口保留 LSTM 参数别名向后兼容）",
     version="2.0.0",
 )
 
@@ -161,8 +161,9 @@ def predict_short_term(req: PredictRequest):
         pred_vals, metrics = predict_ewma(flows, req.horizon_steps)
         model_used = "EWMA"
     else:
+        # 兼容历史 LSTM 入参别名：实际统一由 MLP_NN 神经网络执行并如实上报 model_used="MLP_NN"
         pred_vals, metrics = predict_neural_network(timestamps, flows, req.horizon_steps)
-        model_used = req.model_name
+        model_used = "MLP_NN"
 
     delta = _infer_delta(timestamps)
     series = _build_predicted_series(timestamps[-1], delta, pred_vals)

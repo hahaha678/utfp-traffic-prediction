@@ -9,9 +9,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
 ![Docker](https://img.shields.io/badge/Docker%20Compose-Ready-2496ED)
 
-UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量监测与短时预测平台。它采集路网卡口的流量、车速和占有率数据，在监控大屏和地图上实时展示路况；用神经网络和指数平滑模型预测未来 15 分钟到 6 小时的车流，并自动生成拥堵预警。调度员可以向 DeepSeek AI 调度助手追问疏导方案，派单后由系统记录处置过程，形成闭环。
-
-<!-- TODO: 在 docs/images/ 下补充 2~3 张截图（监控大屏 / 预测对比 / AI 研判），并在此处引用 -->
+UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量监测与短时预测平台。它采集路网卡口的流量、车速和占有率数据，在监控大屏和地图上实时展示路况；用轻量神经网络和指数平滑模型预测未来 15 分钟到 6 小时的车流，并自动生成拥堵预警。调度员可以向 DeepSeek AI 调度助手追问疏导方案，派单后由系统记录处置过程，形成闭环。
 
 ---
 
@@ -21,6 +19,10 @@ UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量
 - [2. 系统架构](#2-系统架构)
 - [3. 环境要求](#3-环境要求)
 - [4. 快速开始](#4-快速开始)
+  - [4.1 获取代码](#41-获取代码)
+  - [4.2 方式一：Docker Compose 一键全栈启动（推荐）](#42-方式一docker-compose-一键全栈启动推荐)
+  - [4.3 方式二：本地源码启动（开发调试）](#43-方式二本地源码启动开发调试)
+  - [4.4 访问系统与演示账号](#44-访问系统与演示账号)
 - [5. 目录结构](#5-目录结构)
 - [6. 接口文档](#6-接口文档)
 - [7. 核心模块说明](#7-核心模块说明)
@@ -28,38 +30,40 @@ UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量
 - [9. 运行测试](#9-运行测试)
 - [10. 常见问题](#10-常见问题)
 - [11. 生产部署注意事项](#11-生产部署注意事项)
-- [12. 相关文档与致谢](#12-相关文档与致谢)
+- [12. 相关文档与声明](#12-相关文档与声明)
 
 ---
 
 ## 1. 功能特性
 
-| 模块 | 功能 | 角色 |
-|------|------|------|
-| 交通态势大屏 | 近 24 小时 KPI 汇总（`O(1)` 索引聚合）、济南主城区离线地图卡口态势、各区拥堵指数排名；支持 30 秒动态 TTL 缓存 + SingleFlight 防击穿，数据变化时通过 WebSocket 推送原地刷新 | 全部 |
-| 短时流量预测 | 支持 MLP_NN / LSTM / EWMA 三种模型，预测 1~24 步（每步 15 分钟），可同时运行两个模型对比，输出 MAE / RMSE / MAPE，可融合相邻卡口数据（含 `@RateLimit` 防护） | 全部 |
-| 拥堵预警与 AI 调度 | 预警工单查询、派单（`@Idempotent` 防重）、乐观锁 CAS 处置防并发覆盖（冲突返 `409`）；DeepSeek 通过独立线程池 `aiSseExecutor` 以 SSE 流式输出疏导方案，支持多轮追问与 `@Tool` 实时查库 | 全部 |
-| 卡口与数据管理 | 卡口增删改查、24 小时历史流量曲线、CSV 模板下载与 `INSERT IGNORE` 批量导入 | 查询：全部；编辑：ADMIN |
-| 高并发流量上报网关 | 面向卡口/网关的批量上报接口（`POST /api/v1/ingest/traffic`，HTTP 202），`Semaphore(5000)` 整批原子背压 + 单写者 500ms/200 条去重排序批量 Upsert 削峰 | 上报：ADMIN；观测：全部 |
-| 统计报表 | 导出历史流量、预警工单的 CSV 报表（含防公式注入与 `@RateLimit` 限流） | 全部 |
-| 模拟实时采集 | 一键启停 / 单步推进的路况仿真，可只清理模拟产生的数据，用于演示完整链路 | 全部 |
-| 用户与权限 | JWT 登录（IP 限流防爆破）、退出黑名单、5 分钟用户状态缓存 + 变更秒级驱逐；账号增删改、启停、重置密码 | ADMIN |
-| 审计与运维 | 全链路 `TraceId`（跨前端 / 线程池 / Python 透传）、声明式 `@AuditLog` 异步审计、Micrometer/Prometheus 指标与大屏「📊 运行监控」抽屉（JVM / 缓存命中率 / 4 组线程池 / 削峰队列 / 慢请求追踪） | 审计日志：ADMIN；监控抽屉：全部已登录用户 |
+| 模块 | 业务功能 | 适用角色 |
+|------|----------|----------|
+| 交通态势大屏 | 近 24 小时 KPI 汇总、济南主城区离线地图卡口态势、各区拥堵指数排名；路况变化时实时推送原地刷新 | 全部 |
+| 短时流量预测 | 支持 `MLP_NN` 与 `EWMA` 两种模型（单模型接口保留 `LSTM` 参数别名向后兼容，实际由 `MLP_NN` 执行），预测未来 1~24 步（每步 15 分钟），支持双模型同屏对比、MAE / RMSE / MAPE 误差评估及相邻卡口空间融合 | 全部 |
+| 拥堵预警与 AI 调度 | 预警工单检索、派单、处置闭环与并发防覆盖；集成 DeepSeek AI 调度助手以流式输出疏导方案，支持多轮追问并实时查询卡口与预警数据 | 全部 |
+| 卡口与数据管理 | 卡口增删改查、24 小时历史流量曲线、CSV 模板下载与批量导入（逐行校验与去重入库） | 查询：全部；编辑：ADMIN |
+| 批量流量上报网关 | 面向卡口/采集网关的高并发异步批量流量上报接口（`POST /api/v1/ingest/traffic`）及队列状态观测 | 上报：ADMIN；观测：全部 |
+| 统计报表 | 导出历史流量、预警工单的 CSV 报表（含防表格公式注入处理） | 全部 |
+| 模拟实时采集 | 一键启停 / 单步推进的路况仿真，支持只清理模拟产生的数据，便于演示完整业务链路 | 全部 |
+| 用户与权限 | JWT 登录与登出失效、账号增删改、启停与重置密码，支持管理员（ADMIN）与调度员（DISPATCHER）角色隔离 | ADMIN |
+| 审计与运维监控 | 操作审计日志查询、全链路异常追踪与大屏「📊 运行监控」抽屉（查看服务状态、缓存、线程池、队列与慢接口） | 审计日志：ADMIN；监控抽屉：全部已登录用户 |
 
 ## 2. 系统架构
 
 ```mermaid
 flowchart LR
-    U["浏览器 Vue 3 前端 :5173"]
+    U["浏览器 Vue 3 前端"]
+    G["Nginx 网关 :80（Docker） / Vite 开发代理 :5173（本地）"]
     B["Spring Boot 业务后端 :8080"]
     P["FastAPI 预测微服务 :8001"]
     D["DeepSeek API（可选）"]
     M[("MySQL 8")]
     R[("Redis（可选）")]
 
-    U -->|"REST /api"| B
-    U <-->|"WebSocket STOMP /ws"| B
-    U -->|"SSE AI 流式研判"| B
+    U -->|"HTTP / WS / SSE"| G
+    G -->|"REST /api（拦截公网 /actuator）"| B
+    G <-->|"WebSocket STOMP /ws"| B
+    G -->|"SSE 无缓冲流式 /api/v1/alerts/"| B
     B -->|"HTTP + Resilience4j 熔断"| P
     B -->|"Spring AI 熔断 + 限流"| D
     B --> M
@@ -68,12 +72,17 @@ flowchart LR
 
 | 层 | 技术栈 |
 |----|--------|
-| 前端 | Vue 3.5、Vite 6、Element Plus、ECharts 5、Pinia、Vue Router、原生 WebSocket STOMP 客户端 |
-| 后端 | Spring Boot 3.4.5、Spring Security + JJWT、MyBatis-Plus、Spring AI 1.0（OpenAI 兼容协议接入 DeepSeek）、Resilience4j、Redis + Caffeine、WebSocket (STOMP)、springdoc-openapi |
+| 前端与网关 | Vue 3.5、Vite 6、Element Plus、ECharts 5、Pinia、Vue Router、原生 WebSocket STOMP 客户端、Nginx |
+| 后端 | Spring Boot 3.4.5、Spring Security + JJWT、MyBatis-Plus、Flyway、Spring AI 1.0（OpenAI 兼容协议接入 DeepSeek）、Resilience4j、Redis + Caffeine、WebSocket (STOMP)、springdoc-openapi |
 | 预测服务 | Python FastAPI、NumPy、scikit-learn |
 | 存储 | MySQL 8.0（6 张核心表）、Redis（可选） |
 
 ## 3. 环境要求
+
+> [!TIP]
+> **Docker Compose 一键部署模式**仅需安装 **Docker（含 Compose v2）**，无需本机预先安装 JDK、Maven、Node.js、Python、MySQL 或 Redis。
+
+若需**本地源码开发调试**，环境要求如下：
 
 | 组件 | 版本 | 是否必需 | 说明 |
 |------|------|----------|------|
@@ -87,26 +96,78 @@ flowchart LR
 
 ## 4. 快速开始
 
-### 4.1 初始化数据库
+### 4.1 获取代码
 
-在 MySQL 8.0 中依次执行以下两个脚本（Navicat / Workbench 或命令行均可）：
+以下命令在 Linux / macOS（`bash` / `zsh`）与 Windows（PowerShell 5.1+）中均可直接执行：
+
+```bash
+git clone https://github.com/hahaha678/utfp-traffic-prediction.git
+cd utfp-traffic-prediction
+```
+
+### 4.2 方式一：Docker Compose 一键全栈启动（推荐）
+
+编排启动 `mysql:8.0`、`redis:7-alpine`、`predict-service`、`backend`、`frontend`（Nginx 网关）共 5 个容器。以下命令在 **bash / PowerShell 通用**：
+
+```bash
+# 1. 一键构建并后台启动（无需 .env 文件，全部变量均有默认值；如需自定义密码、端口或 DeepSeek Key，可复制 .env.example 为 .env 覆盖）
+docker compose up -d --build
+
+# 2. 查看 5 个服务的健康检查状态（等待全部 healthy）
+docker compose ps
+
+# 3. 实时查看后端日志（自动携带 [trace=...] 链路标识）
+docker compose logs -f backend
+
+# 4. 停止并移除容器（保留数据库与 Redis 持久化卷；如需清空数据卷追加 -v）
+docker compose down
+```
+
+- **默认入口与端口安全**：
+  - 前端 Nginx 默认监听 `http://localhost`（`80` 端口）。**Windows 环境下 `80` 端口常被 IIS 或系统服务占用**，可在 `.env` 中设置 `FRONTEND_PORT=8088` 后重启；
+  - 后端宿主机端口默认仅绑定回环网卡 `127.0.0.1:8080`（可通过 `BACKEND_BIND` / `BACKEND_PORT` 配置），避免公网绕过 Nginx 直接访问 `/actuator/` 或 Swagger；
+  - 预测微服务 `predict-service` 仅在 Docker 内网 `expose` `8001` 端口，不对宿主机暴露。
+- **网关与自动初始化**：
+  - [frontend/nginx.conf](frontend/nginx.conf) 内置 SPA History 回退、`/api/v1/alerts/` SSE 无缓冲流式转发、`/ws` WebSocket Upgrade、`X-Trace-Id` 与客户端真实 IP 透传，以及拦截公网 `/actuator` 返回 `403`；
+  - 首次启动时 `mysql` 容器按序执行 `init_schema.sql` 与 `seed_data.sql`（`utf8mb4`），随后后端由 Flyway 完成基线与增量迁移。
+
+### 4.3 方式二：本地源码启动（开发调试）
+
+<details>
+<summary><b>展开查看本地源码启动步骤（支持 Linux / macOS 与 Windows）</b></summary>
+
+#### 1. 初始化数据库
+
+在 MySQL 8.0 中依次执行建表脚本与种子数据：
+
+```bash
+# Linux / macOS (bash)
+mysql -u root -p < sql/init_schema.sql
+mysql -u root -p < sql/seed_data.sql
+```
 
 ```powershell
-# PowerShell 不支持 "<" 重定向，需借助 cmd
+# Windows (PowerShell 不支持 "<" 重定向，需借助 cmd)
 cmd /c "mysql -u root -p < sql\init_schema.sql"
 cmd /c "mysql -u root -p < sql\seed_data.sql"
 ```
 
-- `init_schema.sql`：创建 `utfp_traffic` 库及 6 张表
-- `seed_data.sql`：写入 2 个演示账号、8 个济南卡口、768 条 15 分钟粒度的 24 小时流量记录、6 条预测对比记录、7 条预警工单和 10 条审计日志
+- `init_schema.sql`：创建 `utfp_traffic` 库及 6 张表；
+- `seed_data.sql`：写入 2 个演示账号、8 个济南卡口、768 条 15 分钟粒度的 24 小时流量记录、6 条预测对比记录、7 条预警工单和 10 条审计日志。
 
-### 4.2 配置环境变量
+#### 2. 配置环境变量
+
+```bash
+# Linux / macOS
+cp .env.example .env
+```
 
 ```powershell
+# Windows PowerShell
 Copy-Item .env.example .env
 ```
 
-编辑 `.env`，**至少填写 `MYSQL_PASSWORD`**。全部变量如下：
+编辑 `.env`，**至少填写 `MYSQL_PASSWORD`**。主要变量如下：
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
@@ -117,92 +178,76 @@ Copy-Item .env.example .env
 | `PREDICT_SERVICE_URL` | `http://127.0.0.1:8001` | 预测微服务地址 |
 | `DEEPSEEK_API_KEY` | 空 | 留空则使用本地规则引擎 |
 | `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | `https://api.deepseek.com` / `deepseek-chat` | DeepSeek 接入参数 |
+| `FRONTEND_PORT` / `BACKEND_BIND` / `BACKEND_PORT` | `80` / `127.0.0.1` / `8080` | Docker Compose 可选端口与网卡绑定 |
 
 > [!NOTE]
-> 后端通过 `spring.config.import: optional:file:../.env` 直接读取根目录的 `.env`，因此无论用一键脚本还是手动 `mvn spring-boot:run`，配置都会生效，无需再手动设置 `$env:XXX`。
+> 后端通过 `spring.config.import: optional:file:../.env[.properties]` 直接读取根目录的 `.env`，无论用一键脚本还是手动 `mvn spring-boot:run` 均自动生效。
 
-### 4.3 安装依赖（首次）
+#### 3. 安装依赖（首次）
+
+```bash
+# Linux / macOS
+cd predict-service
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+cd ../frontend
+npm install
+cd ..
+```
 
 ```powershell
-# Python 预测服务
+# Windows PowerShell
 cd predict-service
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
-cd ..
-
-# 前端
-cd frontend
+cd ..\frontend
 npm install
 cd ..
 ```
 
 后端依赖由 Maven 在首次启动时自动下载。
 
-### 4.4 启动服务
+#### 4. 启动服务
 
-**方式 A：Windows 一键启动（推荐）**
+**Windows 一键启动**（自动加载 `.env`、检查环境与端口并分别拉起 3 个窗口；支持 `-DryRun` / `-SkipPortCheck` / `-SkipEnv`）：
 
 ```powershell
 .\start_dev.ps1
 ```
 
-脚本依次执行：加载 `.env` → 检查 Python 虚拟环境、JDK、Maven、Node、`node_modules` 和端口占用 → 分别打开 3 个终端窗口启动三个服务。可用参数：
+**跨平台手动分别启动**（打开 3 个终端，均从项目根目录开始）：
 
-| 参数 | 作用 |
-|------|------|
-| `-DryRun` | 只做环境检查并打印启动命令，不实际启动 |
-| `-SkipPortCheck` | 跳过端口占用检查 |
-| `-SkipEnv` | 不加载 `.env`，只使用系统环境变量 |
-
-**方式 B：手动分别启动**（打开 3 个终端，均从项目根目录开始）
+```bash
+# Linux / macOS
+# 终端 1：预测微服务 :8001
+cd predict-service && ./.venv/bin/python main.py
+# 终端 2：业务后端 :8080
+cd backend && mvn spring-boot:run
+# 终端 3：前端 :5173
+cd frontend && npm run dev
+```
 
 ```powershell
+# Windows PowerShell
 # 终端 1：预测微服务 :8001
 cd predict-service; .\.venv\Scripts\python.exe main.py
-
 # 终端 2：业务后端 :8080
 cd backend; mvn spring-boot:run
-
 # 终端 3：前端 :5173
 cd frontend; npm run dev
 ```
 
-**方式 C：Docker Compose 一键全栈部署（推荐用于演示与交付）**
+</details>
 
-无需本机预先安装 MySQL、Redis、JDK、Python 或 Node.js，直接编排启动 `mysql:8.0`、`redis:7-alpine`、`predict-service`、`backend`、`frontend`（Nginx 网关）共 5 个容器：
+### 4.4 访问系统与演示账号
 
-```powershell
-# 1. 一键构建并后台启动（无需 .env 文件，全部变量均提供安全默认值；如需自定义密码或 DeepSeek Key，可在 .env 中覆盖）
-docker compose up -d --build
-
-# 2. 查看 5 个服务的健康检查状态（等待全部 healthy）
-docker compose ps
-
-# 3. 实时查看后端日志（自动携带 [trace=...] 链路标识）
-docker compose logs -f backend
-
-# 4. 停止并移除容器（保留数据库与 Redis 持久化卷；如需连同数据卷一起清空可追加 -v）
-docker compose down
-```
-
-- **默认入口**：浏览器访问 http://localhost（可通过环境变量 `FRONTEND_PORT` 覆盖，默认 `80`）；后端直连端口默认 `8080`（`BACKEND_PORT`）。
-- **网关路由特性**（`frontend/nginx.conf`）：
-  - SPA History 回退（`try_files $uri $uri/ /index.html`）；
-  - `/api/v1/alerts/` 开启 SSE 无缓冲流式转发（`proxy_buffering off`、`proxy_read_timeout 3600s`），保障 DeepSeek 流式预案与追问逐字输出；
-  - `/ws` 开启 WebSocket Upgrade，支持 STOMP 实时拥堵预警广播；
-  - `/api/` 透传 `X-Trace-Id` 与真实客户端 IP（`X-Real-IP` / `X-Forwarded-For`）；
-  - 显式拦截外网 `/actuator/` 并返回 `403`，避免向公网暴露内部监控端点。
-- **数据库自动初始化**：首次启动时 `mysql` 容器强制以 `utf8mb4` 字符集按顺序执行 `01-init_schema.sql` 与 `02-seed_data.sql`，随后后端通过 Flyway 自动完成基线与增量迁移。
-
-### 4.5 访问系统
-
-| 入口 | 地址 |
-|------|------|
-| 前端界面 | http://localhost:5173 |
-| 后端 Swagger 文档 | http://127.0.0.1:8080/swagger-ui/index.html |
-| 后端健康检查 | http://127.0.0.1:8080/api/v1/health |
-| 预测服务文档 | http://127.0.0.1:8001/docs |
-| 预测服务健康检查 | http://127.0.0.1:8001/health（返回 `{"status":"UP"}`） |
+| 入口 | Docker Compose 模式 | 本地源码模式 | 说明 |
+|------|---------------------|--------------|------|
+| 前端界面 | http://localhost（若改端口则为 `http://localhost:<FRONTEND_PORT>`） | http://localhost:5173 | Web 主入口 |
+| 后端 Swagger 文档 | http://127.0.0.1:8080/swagger-ui/index.html | http://127.0.0.1:8080/swagger-ui/index.html | Docker 模式默认仅绑定 `127.0.0.1` |
+| 后端健康检查 | http://127.0.0.1:8080/api/v1/health | http://127.0.0.1:8080/api/v1/health | 返回服务健康状态 |
+| 预测服务文档 | *仅容器内网可访问* | http://127.0.0.1:8001/docs | Docker 模式未向宿主机映射 `8001` |
+| 预测服务健康检查 | *仅容器内网可访问* | http://127.0.0.1:8001/health | 返回 `{"status":"UP"}` |
 
 默认演示账号：
 
@@ -217,18 +262,18 @@ docker compose down
 ## 5. 目录结构
 
 ```text
-utfp-project/
-├── docker-compose.yml     # 5 服务生产编排（MySQL / Redis / Predict / Backend / Nginx Frontend）
+utfp-traffic-prediction/
+├── docker-compose.yml     # 5 服务编排（MySQL / Redis / Predict / Backend / Nginx Frontend）
 ├── .dockerignore          # Docker 构建上下文排除清单
 ├── .github/workflows/     # GitHub Actions 4-Job 并行 CI（backend / predict / frontend / docker）
 ├── start_dev.ps1          # Windows 一键启动脚本（自动加载 .env）
 ├── .env.example           # 环境变量模板
 ├── sql/                   # 建表脚本、增量迁移脚本（migrations/）、种子数据、CSV 导入样例
 ├── scripts/               # PeMS08 转换脚本（convert_pems.py）、高并发压测脚本（benchmark_concurrency.py）
-├── docs/                  # 补充文档（模拟引擎、压测对比报告 benchmark_v1.6_report.md、需求与设计说明书）
+├── docs/                  # 工程架构文档（architecture.md）、模拟引擎、压测报告、设计阶段文档
 ├── predict-service/       # Python FastAPI 预测微服务（含 Dockerfile）
 │   ├── main.py            #   入口：/health、/predict/short-term、/predict/compare（含 X-Trace-Id 中间件）
-│   ├── models/            #   MLP 残差时序神经网络、EWMA 双指数平滑
+│   ├── models/            #   MLP 残差时序神经网络（mlp_nn_model.py）、EWMA 双指数平滑（ewma_model.py）
 │   ├── utils/             #   MAE / RMSE / MAPE 指标
 │   └── tests/             #   单元测试
 ├── backend/               # Spring Boot 业务后端（含多阶段 Dockerfile）
@@ -236,7 +281,7 @@ utfp-project/
 │       ├── controller/    #   11 个 REST 控制器（含高并发流量上报网关、可观测性聚合接口）
 │       ├── service/       #   异步批量上报削峰、模拟实时采集引擎、异步审计日志服务
 │       ├── ai/            #   Spring AI @Tool 业务查询工具
-│       ├── client/        #   预测服务 / DeepSeek 客户端（熔断、限流、降级、X-Trace-Id 透传）
+│       ├── client/        #   预测服务 / DeepSeek 客户端（熔断、限流、真实回测降级、X-Trace-Id 透传）
 │       ├── infra/         #   TraceIdFilter、慢请求采样、两级缓存/SingleFlight/原子锁、@RateLimit/@Idempotent/@AuditLog AOP、Prometheus 指标绑定
 │       ├── security/      #   JWT 生成、校验与过滤器
 │       ├── config/        #   安全、4 组受管线程池 + MdcTaskDecorator、WebSocket、Spring AI、OpenAPI 配置
@@ -272,17 +317,17 @@ utfp-project/
 
 ## 7. 核心模块说明
 
-- **短时预测**：后端调用 FastAPI 预测服务。`MLP_NN` 是轻量一阶残差时序神经网络，可融合相邻卡口的流量；`EWMA` 是双指数平滑基线模型。`/predict/compare` 用同一组数据同时运行两个模型并比较误差指标。
-- **AI 调度助手**：基于 Spring AI 1.0 `ChatClient`。模型通过 `TrafficAiTools`（`@Tool`）实时查询卡口、流量和预警数据，并保存多轮对话上下文；Resilience4j 负责熔断（`deepseekAi`）和限流（每分钟 12 次），失败时自动改用本地专家规则引擎。
-- **高并发读写治理与压测验证**：
-  - **读链路**：大屏采用 `uk_station_time` 索引 `O(1)` 聚合 SQL 消除 N+1；`CacheAndLockService` 提供按条动态 TTL、`inFlight` SingleFlight 防击穿、`evictEpoch` 防脏回写、±20% TTL 抖动防雪崩、CAS 单线程探活与 Redis Lua 原子解锁/`SCAN` 前缀清理；`UserAuthCacheService` 实现 99%+ JWT 鉴权零查库且变更秒级驱逐。实测 100 并发冷读大屏 QPS 从 `413.76` 提升至 `2033.02`（**4.91x**），P95 延迟降低 **81.2%**，数据库回源 100→1。
-  - **写链路与并发安全**：4 组有界线程池（`aiSseExecutor`、`ingestConsumerExecutor`、`asyncAuditExecutor`、`alertEventExecutor`）舱壁隔离；`TrafficIngestService` 以 `Semaphore(5000)` 整批原子背压 + 单写者去重排序攒批 `upsertBatch` 实现 `46,963 条/s` 异步受理与 `3,243 条/s` 端到端落库；预警工单通过 `version` 乐观锁 CAS（20 并发严格 1×200 + 19×409）、`@Idempotent` 幂等防重与 `@RateLimit`（Redis Lua / Caffeine 多窗口，429 + `Retry-After`）保障强一致与防刷。详见 [docs/benchmark_v1.6_report.md](docs/benchmark_v1.6_report.md)。
-- **实时推送**：`AlertEventBus` 通过 `alertEventExecutor`、Redis Stream 和 WebSocket 广播预警与 `TRAFFIC_UPDATED` 事件，前端收到后防抖刷新。
-- **模拟实时采集**：用于演示的路况仿真引擎，详见 [docs/simulator.md](docs/simulator.md)。
-- **全链路追踪 `TraceId` 与日志归档**：入口过滤器 `TraceIdFilter`（最高优先级）在 `chain.doFilter` 之前校验/生成防 CRLF 注入的 16 位 `X-Trace-Id` 并回写响应头（确保 SSE 与 CSV 流式下载不丢失），同时注入 SLF4J MDC；经由 `MdcTaskDecorator` 透传至全部 4 组受管线程池，经由 `PythonPredictClient` 透传至 FastAPI 预测微服务。所有统一响应及 401/403/409/429/500 异常 JSON 均自动附带 `traceId`，前端发生 5xx 或网络异常时会在错误提示中展示 `TraceId` 便于快速排障；日志支持按天/20MB 滚动压缩归档至 `${LOG_PATH:-logs}`。
-- **Prometheus 指标与大屏「运行态监控抽屉」**：通过 `UtfpMetricsBinder` 暴露 `utfp_cache_*`、`utfp_ingest_*`、`utfp_threadpool_*`、`utfp_slow_requests_total` 等标准化 Micrometer/Prometheus 指标（`/actuator/prometheus` 与 `/actuator/metrics/**` 要求 `ADMIN` 权限，且 Nginx 网关默认对公网返回 `403`）。在大屏顶部点击「📊 运行监控」按钮（或中间件状态徽章）即可打开运行态监控抽屉（聚合接口 `GET /api/v1/system/observability`），实时查看 JVM 堆内存/CPU、缓存命中率与 SingleFlight 合并数、4 组线程池活跃与队列水位、异步削峰管道、熔断器状态以及最近慢接口 `TraceId`（支持一键复制、5 秒自动轮询开关与深浅主题自适应）。
-- **声明式 `@AuditLog` 与安全**：JWT 无状态认证 + 账号状态缓存秒级吊销；关键写操作通过声明式 `@AuditLog` AOP 与 `AsyncAuditLogService` 异步落库 `sys_audit_log`（异常、失败及重复检测分支不误记）。
-- **Flyway 数据库演进与 CI/CD**：后端集成 Flyway（`baseline-on-migrate: true`），无缝兼容本地已有库与容器新库；GitHub Actions（`.github/workflows/ci.yml`）并行运行后端单测、预测服务单测、前端生产构建与 Docker 多阶段镜像构建校验。
+下表概括核心工程机制；完整的类职责、并发保护细节与指标定义见 [docs/architecture.md](docs/architecture.md)。
+
+| 模块 | 核心实现与工程设计 | 验证数据与专项文档 |
+|------|--------------------|-------------------|
+| 短时预测与降级 | `MLP_NN`（`sklearn` `MLPRegressor` 一阶残差时序 + 空间邻站融合）与 `EWMA` 双模型对比；单模型接口保留 `LSTM` 入参别名并统一返回 `MLP_NN`；服务离线时熔断降级至 Java 本地启发式曲线（真实滚动一步回测）并在界面显式标注非 MLP | 详见 [docs/architecture.md](docs/architecture.md#1-短时交通流量预测与离线降级) |
+| AI 调度助手 | 基于 Spring AI 1.0 `ChatClient` + `@Tool` 实时查库 + 独立 `aiSseExecutor` SSE 推流；Resilience4j 负责熔断与 12 次/分限流，异常或未配置 Key 时降级至本地专家规则引擎 | 详见 [docs/architecture.md](docs/architecture.md#2-ai-调度助手与降级策略) |
+| 高并发读链路 | `uk_station_time` 索引 `O(1)` 聚合 SQL + 两级缓存（SingleFlight 防击穿、`evictEpoch` 防脏回写、±20% TTL 抖动防雪崩、Redis 故障秒级降级 Caffeine）+ 99%+ 零查库 JWT 状态缓存 | **本地单机 `CAFFEINE_FALLBACK`（无 Redis）模式实测**：100 并发冷读大屏 `413.76 → 2033.02 QPS`（4.91x），P95 降 81.2%，回源 `100 → 1`；见 [压测报告](docs/benchmark_v1.6_report.md) |
+| 高并发写与一致 | 4 组有界线程池舱壁隔离；`Semaphore(5000)` 整批原子背压 + 单写者 500ms/200 条去重排序攒批 Upsert；工单 `version` 乐观锁 CAS（冲突返 `409`）、`@Idempotent` 幂等防重与 `@RateLimit`（429 + `Retry-After`） | **本地单机 `CAFFEINE_FALLBACK`（无 Redis）模式实测**：突发受理吞吐（50×40 条）`46,963 条/s`、端到端落库 `3,243 条/s`、20 并发处置严格 `1×200 + 19×409`；见 [压测报告](docs/benchmark_v1.6_report.md) |
+| 实时推送与仿真 | `AlertEventBus` 通过 Redis Stream（降级走本地事件）与 WebSocket STOMP 广播预警和 `TRAFFIC_UPDATED` 防抖刷新；内置可控模拟采集引擎便于端到端演示 | 详见 [docs/simulator.md](docs/simulator.md) |
+| 追踪、监控与审计 | 最高优先级 `TraceIdFilter`（防 CRLF 注入）+ `MdcTaskDecorator` 跨 4 组线程池与 Python 透传；Micrometer/Prometheus 指标 + 大屏「📊 运行监控」抽屉；声明式 `@AuditLog` 异步审计 | 详见 [docs/architecture.md](docs/architecture.md#6-全链路追踪可观测性与安全审计) |
+| 演进与 CI/CD | Flyway（`baseline-on-migrate: true`）管理增量迁移；GitHub Actions 4-Job 并行校验后端/预测单测、前端生产构建与 Docker 多阶段镜像构建 | 见 [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 
 ## 8. 数据导入与 PeMS 数据集转换
 
@@ -303,9 +348,9 @@ JN-001,2026-12-20 08:15:00,1510,16.8,74.2
 
 导入时遇到列数不足、卡口编码不存在等问题的行会被跳过，并在导入结果中逐行列出原因。
 
-**PeMS08 公开数据集转换**：
+**PeMS08 公开数据集转换**（bash / PowerShell 通用）：
 
-```powershell
+```bash
 # 自测模式：自动生成样例数据，转换并校验
 python scripts/convert_pems.py --demo
 
@@ -318,21 +363,51 @@ python scripts/convert_pems.py --input pems08.csv --output utfp_import.csv --sta
 
 ## 9. 运行测试
 
-```powershell
-# 后端单元测试（96 项：TraceId/MDC/AOP审计/Prometheus指标/SingleFlight/乐观锁/限流/幂等/异步削峰/模拟引擎/报表转义等）
-cd backend; mvn test
+**Linux / macOS（`bash`）**：
 
-# 预测服务单元测试（11 项：含 X-Trace-Id 透传与 CRLF 清洗校验）
-cd predict-service; .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```bash
+# 后端单元测试（97 项：TraceId/MDC/AOP审计/Prometheus指标/SingleFlight/乐观锁/限流/幂等/异步削峰/降级真实回测/模拟引擎等）
+(cd backend && mvn test)
+
+# 预测服务单元测试（12 项：含 LSTM 别名返回 MLP_NN 与 X-Trace-Id CRLF 清洗校验）
+(cd predict-service && ./.venv/bin/python -m unittest discover -s tests -v)
 
 # 前端生产构建检查
-cd frontend; npm run build
+(cd frontend && npm run build)
 
 # 高并发压测验证（需后端已运行于 127.0.0.1:8080，压测后自动清理临时卡口 BENCH-TMP）
+python3 scripts/benchmark_concurrency.py --mode full
+```
+
+**Windows（PowerShell）**：
+
+```powershell
+# 后端单元测试（97 项）
+Push-Location backend; mvn test; Pop-Location
+
+# 预测服务单元测试（12 项）
+Push-Location predict-service; .\.venv\Scripts\python.exe -m unittest discover -s tests -v; Pop-Location
+
+# 前端生产构建检查
+Push-Location frontend; npm run build; Pop-Location
+
+# 高并发压测验证（需后端已运行于 127.0.0.1:8080）
 python scripts/benchmark_concurrency.py --mode full
 ```
 
 ## 10. 常见问题
+
+<details>
+<summary><b>Docker 启动提示 80 端口被占用（Windows IIS 常见）</b></summary>
+
+在 `.env` 中设置其他端口后重新启动即可，例如：
+
+```dotenv
+FRONTEND_PORT=8088
+```
+
+然后访问 `http://localhost:8088`。
+</details>
 
 <details>
 <summary><b>运行 start_dev.ps1 提示"禁止运行脚本"</b></summary>
@@ -354,8 +429,14 @@ powershell -ExecutionPolicy Bypass -File .\start_dev.ps1
 <summary><b>端口 8001 / 8080 / 5173 被占用</b></summary>
 
 ```powershell
+# Windows PowerShell
 Get-NetTCPConnection -LocalPort 8080 -State Listen | Select-Object OwningProcess
 Stop-Process -Id <PID>
+```
+
+```bash
+# Linux / macOS
+lsof -i :8080
 ```
 </details>
 
@@ -368,34 +449,49 @@ Stop-Process -Id <PID>
 <details>
 <summary><b>AI 研判返回的是"本地规则引擎"内容，而不是 DeepSeek 的回答</b></summary>
 
-可能的原因：① 没有配置 `DEEPSEEK_API_KEY`；② 连续调用失败触发熔断（30 秒后自动半开重试）；③ 超过每分钟 12 次的限流。可以通过 http://127.0.0.1:8080/actuator/circuitbreakers 查看熔断状态。
+可能的原因：① 没有配置 `DEEPSEEK_API_KEY`；② 连续调用失败触发熔断（30 秒后自动半开重试）；③ 超过每分钟 12 次的限流。可以在本机访问 http://127.0.0.1:8080/actuator/circuitbreakers 或打开大屏「📊 运行监控」抽屉查看熔断状态。
 </details>
 
 <details>
 <summary><b>预测请求失败或很慢</b></summary>
 
-确认预测服务已启动（访问 http://127.0.0.1:8001/health）。连续失败会触发 `pythonPredict` 熔断，20 秒后自动半开重试。
+确认预测服务已启动（本地模式访问 http://127.0.0.1:8001/health；Docker 模式执行 `docker compose ps` 检查 `utfp-predict-service` 状态）。连续失败会触发 `pythonPredict` 熔断，20 秒后自动半开重试并切换至本地降级曲线。
 </details>
 
 <details>
-<summary><b>终端输出中文乱码</b></summary>
+<summary><b>Windows 终端输出中文乱码</b></summary>
 
 先执行 `chcp 65001` 切换到 UTF-8 代码页；一键启动脚本已经自动设置了输出编码。
 </details>
 
 ## 11. 生产部署注意事项
 
-项目已提供完整的 Docker Compose 五服务生产编排（含 Nginx 反向代理、SSE 无缓冲与 WebSocket Upgrade 配置，见 [4.4 方式 C](#44-启动服务)）。若需部署到云主机或自定义运维环境，请注意：
+项目已提供完整的 Docker Compose 五服务编排（含 Nginx 反向代理、SSE 无缓冲与 WebSocket Upgrade 配置，见 [4.2 方式一：Docker Compose 一键全栈启动](#42-方式一docker-compose-一键全栈启动推荐)）。部署到云主机或共享运维环境前，请注意：
 
-1. **Docker Compose 部署**：使用 `docker compose up -d --build` 一键拉起全栈；生产环境务必通过宿主机 `.env` 或编排平台注入强随机 `JWT_SECRET` 与非默认 `MYSQL_PASSWORD`，并按需设置 `REDIS_PASSWORD`、`FRONTEND_PORT`。
-2. **手动分离部署**：前端执行 `npm run build` 后将 `frontend/dist/` 托管至 Nginx，可参考 [frontend/nginx.conf](frontend/nginx.conf) 配置 `/api/`、SSE `/api/v1/alerts/`、WebSocket `/ws` 及屏蔽 `/actuator/`；后端执行 `mvn -DskipTests package` 打包并以系统环境变量注入配置运行；预测服务通过 `uvicorn main:app --host 0.0.0.0 --port 8001` 启动并由 `PREDICT_SERVICE_URL` 指向。
-3. **安全加固**：设置至少 32 字节的强随机 `JWT_SECRET`，首次登录后立即修改 `admin` / `dispatcher` 默认密码，为 MySQL 创建最小权限专用账号，仅在内网或配合 `ADMIN` JWT 访问 `/actuator/prometheus`。
+1. **Docker Compose 部署与端口收口**：
+   - 使用 `docker compose up -d --build` 拉起全栈，通过宿主机 `.env` 或编排平台注入强随机 `JWT_SECRET`、非默认 `MYSQL_PASSWORD` 及 `REDIS_PASSWORD`；
+   - `docker-compose.yml` 默认仅将后端绑定到 `127.0.0.1:8080`（`BACKEND_BIND=127.0.0.1`），外网只能通过 Nginx 入口访问，避免绕过 Nginx `/actuator/` 的 `403` 拦截；
+   - 生产环境如无需在宿主机本机直连后端，建议直接移除 `docker-compose.yml` 中 `backend.ports` 映射；若确需远程排查 `/actuator` 或 Swagger，推荐使用 **SSH 端口转发隧道**（`ssh -L 8080:127.0.0.1:8080 user@host`），不要将 `BACKEND_BIND` 暴露为 `0.0.0.0`。
+2. **手动分离部署**：
+   - 前端执行 `npm run build` 后将 `frontend/dist/` 托管至 Nginx，参考 [frontend/nginx.conf](frontend/nginx.conf) 配置 `/api/`、SSE `/api/v1/alerts/`、WebSocket `/ws` 及屏蔽 `/actuator`；
+   - Spring Boot 后端默认监听 `0.0.0.0:8080`，手动分离部署时务必配置 `--server.address=127.0.0.1`（或 `SERVER_ADDRESS=127.0.0.1`）或通过系统防火墙/云安全组禁止公网直连 `8080` 与预测服务 `8001`；
+   - 预测服务通过 `uvicorn main:app --host 127.0.0.1 --port 8001`（跨机部署时绑定内网 IP）启动，由 `PREDICT_SERVICE_URL` 指向。
+3. **安全加固**：
+   - 设置至少 32 字节的强随机 `JWT_SECRET`，首次登录后立即修改 `admin` / `dispatcher` 默认密码，为 MySQL 创建最小权限专用账号；
+   - `/actuator/health` 已默认配置 `show-details: when-authorized`，`/actuator/prometheus` 与 `/actuator/metrics/**` 要求 `ADMIN` 角色；生产环境建议按需关闭 `springdoc.swagger-ui.enabled=false`。
 
-## 12. 相关文档与致谢
+## 12. 相关文档与声明
 
+### 相关文档
+
+- [核心工程架构与实现细节](docs/architecture.md)
 - [高并发压测量化对比报告 (v1.6)](docs/benchmark_v1.6_report.md)
 - [模拟实时采集引擎说明](docs/simulator.md)
-- [需求分析与系统设计说明书](docs/design/需求分析与系统设计说明书.md)
-- [项目设计方案](docs/design/project_design_plan.md)
+- [需求分析与系统设计说明书](docs/design/需求分析与系统设计说明书.md)（设计阶段文档，最终模型实现以本 README 与代码为准）
+- [项目设计方案](docs/design/project_design_plan.md)（设计阶段文档，最终模型实现以本 README 与代码为准）
 
-**数据集致谢**：PeMS08 数据来自美国加州交通局 Caltrans Performance Measurement System（PeMS，https://pems.dot.ca.gov/），整理后的基准版本由 Guo et al. 在 *Attention Based Spatial-Temporal Graph Convolutional Networks for Traffic Flow Forecasting*（AAAI 2019）中发布。系统内置的济南卡口种子数据为演示用的模拟数据。
+### 协议与第三方数据声明
+
+- **项目声明**：本项目为软件工程学习与课程实战项目，**暂未声明开源协议（All Rights Reserved）**，仅供学习、研究与课程评审参考。
+- **地图地理数据**：[frontend/src/assets/geo/jinan.json](frontend/src/assets/geo/jinan.json) 济南主城区行政区划 GeoJSON 数据来源于**高德地图开放平台 / DataV GeoAtlas**，仅供本地学习与界面演示使用，不随本项目代码对外授权。
+- **交通数据集致谢**：PeMS08 数据来自美国加州交通局 Caltrans Performance Measurement System（PeMS，https://pems.dot.ca.gov/），整理后的基准版本由 Guo et al. 在 *Attention Based Spatial-Temporal Graph Convolutional Networks for Traffic Flow Forecasting*（AAAI 2019）中发布。系统内置的济南卡口流量种子数据为演示用的模拟数据。

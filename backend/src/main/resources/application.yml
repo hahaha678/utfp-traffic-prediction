@@ -51,7 +51,7 @@ management:
       application: utfp-backend
   endpoint:
     health:
-      show-details: always
+      show-details: when-authorized
   health:
     # 无 Redis 环境不让 /actuator/health 报错宕机，应用内部优雅降级至 Caffeine
     redis:

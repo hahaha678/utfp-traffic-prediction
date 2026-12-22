@@ -140,6 +140,24 @@ class PredictServiceTest(unittest.TestCase):
             self.assertIsInstance(body["elapsed_ms"], int)
             self.assertGreaterEqual(body["elapsed_ms"], 0)
 
+    def test_short_term_lstm_alias_reports_mlp_nn(self) -> None:
+        history = _make_history(count=36, step_minutes=15)
+        status, body, _ = _asgi_request(
+            "POST",
+            "/predict/short-term",
+            {
+                "station_id": 1,
+                "model_name": "LSTM",
+                "horizon_steps": 6,
+                "history": history,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["station_id"], 1)
+        self.assertEqual(body["model_used"], "MLP_NN")
+        self._assert_series_valid(body["predicted_series"], 6)
+        self._assert_metrics_valid(body["metrics"])
+
     def test_compare_without_neighbor_flows(self) -> None:
         history = _make_history(count=36, step_minutes=15)
         status, body, _ = _asgi_request(
