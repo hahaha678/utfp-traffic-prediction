@@ -6,7 +6,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai
 
-RUN groupadd --system utfp && useradd --system --gid utfp --create-home utfp
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system utfp && useradd --system --gid utfp --create-home utfp
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

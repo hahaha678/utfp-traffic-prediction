@@ -14,7 +14,8 @@ FROM eclipse-temurin:21-jre-alpine
 
 WORKDIR /app
 
-RUN addgroup -S utfp && adduser -S -G utfp utfp \
+RUN apk add --no-cache tzdata \
+    && addgroup -S utfp && adduser -S -G utfp utfp \
     && mkdir -p /app/logs
 
 COPY --from=builder /build/target/utfp-backend-*.jar /app/app.jar
