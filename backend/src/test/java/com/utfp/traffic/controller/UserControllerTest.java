@@ -3,6 +3,7 @@ package com.utfp.traffic.controller;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
+import com.utfp.traffic.infra.AuditLogAspect;
 import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.infra.UserAuthCacheService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
@@ -12,14 +13,20 @@ import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.service.AsyncAuditLogService;
 import jakarta.servlet.http.HttpServletRequest;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -51,10 +58,29 @@ class UserControllerTest {
 
     @BeforeEach
     void setUp() {
-        controller = new UserController(
-                userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper, passwordEncoder);
+        AsyncAuditLogService asyncAuditLogService = new AsyncAuditLogService(auditLogMapper);
+        UserController rawController = new UserController(
+                userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper,
+                passwordEncoder, null, asyncAuditLogService);
+        controller = wrapWithAuditAspect(rawController, asyncAuditLogService);
+
         JwtAuthFilter.LoginUser principal = new JwtAuthFilter.LoginUser(1L, "admin", "ADMIN");
         adminAuth = new UsernamePasswordAuthenticationToken(principal, null, List.of());
+        SecurityContextHolder.getContext().setAuthentication(adminAuth);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(httpReq));
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+        RequestContextHolder.resetRequestAttributes();
+    }
+
+    private UserController wrapWithAuditAspect(UserController target, AsyncAuditLogService auditService) {
+        AspectJProxyFactory proxyFactory = new AspectJProxyFactory(target);
+        proxyFactory.setProxyTargetClass(true);
+        proxyFactory.addAspect(new AuditLogAspect(auditService));
+        return proxyFactory.getProxy();
     }
 
     @Test
@@ -102,11 +128,17 @@ class UserControllerTest {
         assertEquals("op1", resp.getData().username());
         assertEquals("DISPATCHER", resp.getData().role());
         assertEquals(1, resp.getData().status());
-        verify(auditLogMapper, times(1)).insert(any(SysAuditLog.class));
+        ArgumentCaptor<SysAuditLog> auditCaptor = ArgumentCaptor.forClass(SysAuditLog.class);
+        verify(auditLogMapper, times(1)).insert(auditCaptor.capture());
+        assertEquals(1L, auditCaptor.getValue().getUserId());
+        assertEquals("CREATE_USER", auditCaptor.getValue().getAction());
+        assertEquals("新增用户 #99 op1（角色=DISPATCHER，状态=启用）", auditCaptor.getValue().getTarget());
+        assertEquals("127.0.0.1", auditCaptor.getValue().getClientIp());
 
         assertThrows(IllegalArgumentException.class, () -> controller.create(
                 new UserController.CreateUserRequest("op2", "123", "短密码", "DISPATCHER", 1),
                 adminAuth, httpReq));
+        verify(auditLogMapper, times(1)).insert(any(SysAuditLog.class));
     }
 
     @Test
@@ -195,6 +227,12 @@ class UserControllerTest {
         assertEquals(200, resp.getCode());
         assertEquals("$2a$newHash", user.getPasswordHash());
         verify(userMapper, times(1)).updateById(user);
+        ArgumentCaptor<SysAuditLog> auditCaptor = ArgumentCaptor.forClass(SysAuditLog.class);
+        verify(auditLogMapper, times(1)).insert(auditCaptor.capture());
+        assertEquals(1L, auditCaptor.getValue().getUserId());
+        assertEquals("RESET_USER_PASSWORD", auditCaptor.getValue().getAction());
+        assertEquals("重置用户 #5 的登录密码", auditCaptor.getValue().getTarget());
+        assertEquals("127.0.0.1", auditCaptor.getValue().getClientIp());
     }
 
     @Test
@@ -209,16 +247,19 @@ class UserControllerTest {
             }
         };
         List<String> recordedAudits = new ArrayList<>();
+        List<String> recordedTargets = new ArrayList<>();
         AsyncAuditLogService recordingAuditService = new AsyncAuditLogService(auditLogMapper) {
             @Override
             public void recordAsync(Long userId, String action, String target, String clientIp) {
                 recordedAudits.add(userId + "|" + action + "|" + clientIp);
+                recordedTargets.add(target);
             }
         };
 
-        UserController cachedController = new UserController(
+        UserController rawCachedController = new UserController(
                 userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper,
                 passwordEncoder, recordingAuthCache, recordingAuditService);
+        UserController cachedController = wrapWithAuditAspect(rawCachedController, recordingAuditService);
 
         when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
 
@@ -261,6 +302,11 @@ class UserControllerTest {
         assertEquals(200, deleteResp.getCode());
         assertEquals(List.of(88L, 88L, 88L), evictedUserIds);
         assertEquals(List.of("1|CREATE_USER|127.0.0.1", "1|UPDATE_USER|127.0.0.1", "1|DELETE_USER|127.0.0.1"), recordedAudits);
+        assertEquals(List.of(
+                "新增用户 #88 disp88（角色=DISPATCHER，状态=启用）",
+                "更新用户 #88 disp88（角色=DISPATCHER，状态=停用）",
+                "删除用户 #88 disp88（角色=DISPATCHER）"
+        ), recordedTargets);
         verify(auditLogMapper, never()).insert(any(SysAuditLog.class));
     }
 }

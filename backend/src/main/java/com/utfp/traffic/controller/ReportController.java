@@ -3,16 +3,15 @@ package com.utfp.traffic.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
-import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.entity.TrafficRecord;
+import com.utfp.traffic.infra.AuditLog;
 import com.utfp.traffic.infra.RateLimit;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
-import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.service.AsyncAuditLogService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -47,35 +46,42 @@ public class ReportController {
     private final TrafficRecordMapper recordMapper;
     private final CongestionAlertMapper alertMapper;
     private final SysUserMapper userMapper;
-    private final SysAuditLogMapper auditLogMapper;
-    private final AsyncAuditLogService asyncAuditLogService;
+
+    @Autowired
+    public ReportController(RoadStationMapper stationMapper,
+                            TrafficRecordMapper recordMapper,
+                            CongestionAlertMapper alertMapper,
+                            SysUserMapper userMapper) {
+        this.stationMapper = stationMapper;
+        this.recordMapper = recordMapper;
+        this.alertMapper = alertMapper;
+        this.userMapper = userMapper;
+    }
 
     public ReportController(RoadStationMapper stationMapper,
                             TrafficRecordMapper recordMapper,
                             CongestionAlertMapper alertMapper,
                             SysUserMapper userMapper,
                             SysAuditLogMapper auditLogMapper) {
-        this(stationMapper, recordMapper, alertMapper, userMapper, auditLogMapper, null);
+        this(stationMapper, recordMapper, alertMapper, userMapper);
     }
 
-    @Autowired
     public ReportController(RoadStationMapper stationMapper,
                             TrafficRecordMapper recordMapper,
                             CongestionAlertMapper alertMapper,
                             SysUserMapper userMapper,
                             SysAuditLogMapper auditLogMapper,
                             AsyncAuditLogService asyncAuditLogService) {
-        this.stationMapper = stationMapper;
-        this.recordMapper = recordMapper;
-        this.alertMapper = alertMapper;
-        this.userMapper = userMapper;
-        this.auditLogMapper = auditLogMapper;
-        this.asyncAuditLogService = asyncAuditLogService;
+        this(stationMapper, recordMapper, alertMapper, userMapper);
     }
 
     @Operation(summary = "导出历史流量统计报表 (CSV)",
             description = "按卡口或行政区筛选历史交通流量监测数据，导出 UTF-8（带 BOM）编码的 CSV 文件")
     @RateLimit(dimension = RateLimit.Dimension.USER, maxRequests = 15, windowSeconds = 60, key = "reports:traffic-export")
+    @AuditLog(
+            action = "EXPORT_TRAFFIC_REPORT",
+            target = "'导出历史流量报表（stationId=' + (#stationId != null ? #stationId : '全部') + ', district=' + (#district != null && !#district.isBlank() ? #district.trim() : '全部') + ', limit=' + (#limit != null ? #limit : 500) + '）'"
+    )
     @GetMapping("/traffic-export")
     public ResponseEntity<byte[]> exportTrafficReport(
             @RequestParam(required = false) Long stationId,
@@ -135,13 +141,6 @@ public class ReportController {
                     formatCongestionLevel(rec.getCongestionLevel()));
         }
 
-        String target = String.format("导出历史流量报表（stationId=%s, district=%s, limit=%d），共 %d 条",
-                stationId != null ? stationId : "全部",
-                normalizedDistrict != null ? normalizedDistrict : "全部",
-                safeLimit,
-                records.size());
-        writeAuditLog(auth, httpReq, "EXPORT_TRAFFIC_REPORT", target);
-
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"traffic_report.csv\"")
                 .contentType(TEXT_CSV_UTF8)
@@ -151,6 +150,10 @@ public class ReportController {
     @Operation(summary = "导出拥堵预警统计报表 (CSV)",
             description = "按工单状态或卡口筛选拥堵预警工单，关联卡口与处置人信息并导出 UTF-8（带 BOM）编码的 CSV 文件")
     @RateLimit(dimension = RateLimit.Dimension.USER, maxRequests = 15, windowSeconds = 60, key = "reports:alerts-export")
+    @AuditLog(
+            action = "EXPORT_ALERT_REPORT",
+            target = "'导出预警统计报表（status=' + (#status != null ? #status : '全部') + ', stationId=' + (#stationId != null ? #stationId : '全部') + '）'"
+    )
     @GetMapping("/alerts-export")
     public ResponseEntity<byte[]> exportAlertsReport(
             @RequestParam(required = false) Integer status,
@@ -211,12 +214,6 @@ public class ReportController {
                     formatTime(alert.getHandledAt()));
         }
 
-        String target = String.format("导出预警统计报表（status=%s, stationId=%s），共 %d 条",
-                status != null ? status : "全部",
-                stationId != null ? stationId : "全部",
-                alerts.size());
-        writeAuditLog(auth, httpReq, "EXPORT_ALERT_REPORT", target);
-
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"alerts_report.csv\"")
                 .contentType(TEXT_CSV_UTF8)
@@ -271,24 +268,5 @@ public class ReportController {
             return "严重";
         }
         return "一般";
-    }
-
-    private void writeAuditLog(Authentication auth, HttpServletRequest httpReq, String action, String target) {
-        if (auth == null || !(auth.getPrincipal() instanceof JwtAuthFilter.LoginUser user)) {
-            return;
-        }
-        String clientIp = httpReq != null ? httpReq.getRemoteAddr() : "unknown";
-        if (asyncAuditLogService != null) {
-            asyncAuditLogService.recordAsync(user.userId(), action, target, clientIp);
-            return;
-        }
-        if (auditLogMapper != null) {
-            SysAuditLog log = new SysAuditLog();
-            log.setUserId(user.userId());
-            log.setAction(action);
-            log.setTarget(target);
-            log.setClientIp(clientIp);
-            auditLogMapper.insert(log);
-        }
     }
 }

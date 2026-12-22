@@ -1,0 +1,382 @@
+package com.utfp.traffic.infra;
+
+import com.utfp.traffic.client.DeepSeekClient;
+import com.utfp.traffic.common.ApiResponse;
+import com.utfp.traffic.config.ThreadPoolConfig;
+import com.utfp.traffic.controller.SystemStatusController;
+import com.utfp.traffic.entity.RoadStation;
+import com.utfp.traffic.mapper.RoadStationMapper;
+import com.utfp.traffic.mapper.TrafficRecordMapper;
+import com.utfp.traffic.service.TrafficIngestService;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
+import io.micrometer.core.instrument.FunctionCounter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.prometheusmetrics.PrometheusConfig;
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+
+import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class UtfpMetricsBinderTest {
+
+    private CacheAndLockService cacheAndLockService;
+    private TrafficIngestService trafficIngestService;
+    private SlowRequestTracker slowRequestTracker;
+    private ThreadPoolTaskExecutor aiSseExecutor;
+    private ThreadPoolTaskExecutor ingestConsumerExecutor;
+    private ThreadPoolTaskExecutor asyncAuditExecutor;
+    private ThreadPoolTaskExecutor alertEventExecutor;
+    private UtfpMetricsBinder binder;
+
+    @BeforeEach
+    void setUp() {
+        ObjectProvider<StringRedisTemplate> emptyRedisProvider = new ObjectProvider<>() {
+            @Override public StringRedisTemplate getObject(Object... args) { return null; }
+            @Override public StringRedisTemplate getIfAvailable() { return null; }
+            @Override public StringRedisTemplate getIfUnique() { return null; }
+            @Override public StringRedisTemplate getObject() { return null; }
+        };
+        cacheAndLockService = new CacheAndLockService(emptyRedisProvider, false);
+
+        RoadStation station = new RoadStation();
+        station.setId(1L);
+        station.setStationCode("JN-001");
+        station.setStationName("经十路历山路口");
+        station.setFlowThreshold(1200);
+        station.setSpeedThreshold(BigDecimal.valueOf(25.0));
+
+        RoadStationMapper stationMapper = (RoadStationMapper) Proxy.newProxyInstance(
+                RoadStationMapper.class.getClassLoader(),
+                new Class<?>[]{RoadStationMapper.class},
+                (proxy, method, args) -> {
+                    if ("selectList".equals(method.getName())) {
+                        return List.of(station);
+                    }
+                    return defaultPrimitiveReturn(method.getReturnType());
+                });
+
+        TrafficRecordMapper recordMapper = (TrafficRecordMapper) Proxy.newProxyInstance(
+                TrafficRecordMapper.class.getClassLoader(),
+                new Class<?>[]{TrafficRecordMapper.class},
+                (proxy, method, args) -> {
+                    if ("upsertBatch".equals(method.getName()) || "upsertBatchInternal".equals(method.getName())) {
+                        return args != null && args.length > 0 && args[0] instanceof List<?> list ? list.size() : 0;
+                    }
+                    return defaultPrimitiveReturn(method.getReturnType());
+                });
+
+        ThreadPoolConfig poolConfig = new ThreadPoolConfig();
+        aiSseExecutor = poolConfig.aiSseExecutor();
+        ingestConsumerExecutor = poolConfig.ingestConsumerExecutor();
+        asyncAuditExecutor = poolConfig.asyncAuditExecutor();
+        alertEventExecutor = poolConfig.alertEventExecutor();
+
+        trafficIngestService = new TrafficIngestService(
+                recordMapper, stationMapper, cacheAndLockService, ingestConsumerExecutor);
+        slowRequestTracker = new SlowRequestTracker();
+        binder = new UtfpMetricsBinder(
+                cacheAndLockService,
+                trafficIngestService,
+                slowRequestTracker,
+                aiSseExecutor,
+                ingestConsumerExecutor,
+                asyncAuditExecutor,
+                alertEventExecutor);
+    }
+
+    @AfterEach
+    void tearDown() {
+        MDC.clear();
+        if (trafficIngestService != null) {
+            trafficIngestService.shutdown();
+        }
+        if (aiSseExecutor != null) {
+            aiSseExecutor.shutdown();
+        }
+        if (ingestConsumerExecutor != null) {
+            ingestConsumerExecutor.shutdown();
+        }
+        if (asyncAuditExecutor != null) {
+            asyncAuditExecutor.shutdown();
+        }
+        if (alertEventExecutor != null) {
+            alertEventExecutor.shutdown();
+        }
+    }
+
+    @Test
+    void prometheusAndSimpleMetricsRemainFiniteNonNaNAfterGcAndMatchExactNames() throws Exception {
+        PrometheusMeterRegistry prometheusRegistry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        SimpleMeterRegistry simpleRegistry = new SimpleMeterRegistry();
+        binder.bindTo(prometheusRegistry);
+        binder.bindTo(simpleRegistry);
+
+        // 产生真实缓存命中/未命中、上报刷盘、慢请求样本
+        assertEquals("v1", cacheAndLockService.getOrLoad("obs:k1", Duration.ofSeconds(30), () -> "v1"));
+        assertEquals("v1", cacheAndLockService.getOrLoad("obs:k1", Duration.ofSeconds(30), () -> "v2"));
+        assertEquals("v1", cacheAndLockService.getOrLoad("obs:k1", Duration.ofSeconds(30), () -> "v3"));
+
+        TrafficIngestService.IngestRecordItem item = new TrafficIngestService.IngestRecordItem();
+        item.setStationCode("JN-001");
+        item.setRecordTime("2026-12-22 09:00:00");
+        item.setFlowCount(680);
+        item.setAvgSpeed(BigDecimal.valueOf(36.5));
+        item.setOccupancy(BigDecimal.valueOf(22.0));
+        TrafficIngestService.IngestResult ingestResult = trafficIngestService.ingestBatch(List.of(item), true);
+        assertEquals(1, ingestResult.accepted());
+        assertEquals(1, ingestResult.flushed());
+
+        slowRequestTracker.record("abcd1234ef567890", "GET", "/api/v1/dashboard/summary?token=secret", 200, 612L);
+
+        // S9 强引用防 WeakReference NaN 回归校验：显式多次 GC
+        for (int i = 0; i < 3; i++) {
+            byte[] garbage = new byte[1024 * 256];
+            assertNotNull(garbage);
+            System.gc();
+            Thread.sleep(20);
+        }
+
+        // 验证 SimpleMeterRegistry 中所有指标均为有限非 NaN 且与轻量 Getter 一致
+        Gauge hitRateGauge = simpleRegistry.find("utfp.cache.hit.rate").gauge();
+        assertNotNull(hitRateGauge);
+        assertTrue(Double.isFinite(hitRateGauge.value()));
+        assertEquals(cacheAndLockService.getHitRatePercent(), hitRateGauge.value(), 0.01);
+
+        FunctionCounter hitsCounter = simpleRegistry.find("utfp.cache.hits").functionCounter();
+        FunctionCounter missesCounter = simpleRegistry.find("utfp.cache.misses").functionCounter();
+        FunctionCounter coalescedCounter = simpleRegistry.find("utfp.cache.singleflight.coalesced").functionCounter();
+        assertNotNull(hitsCounter);
+        assertNotNull(missesCounter);
+        assertNotNull(coalescedCounter);
+        assertEquals(2.0, hitsCounter.count());
+        assertEquals(1.0, missesCounter.count());
+        assertEquals(1L, cacheAndLockService.getDbLoadCount());
+        assertEquals(0.0, coalescedCounter.count());
+
+        Gauge queueSizeGauge = simpleRegistry.find("utfp.ingest.queue.size").gauge();
+        FunctionCounter acceptedCounter = simpleRegistry.find("utfp.ingest.accepted").functionCounter();
+        FunctionCounter flushedCounter = simpleRegistry.find("utfp.ingest.flushed").functionCounter();
+        FunctionCounter rejectedCounter = simpleRegistry.find("utfp.ingest.rejected").functionCounter();
+        assertNotNull(queueSizeGauge);
+        assertNotNull(acceptedCounter);
+        assertNotNull(flushedCounter);
+        assertNotNull(rejectedCounter);
+        assertEquals(0.0, queueSizeGauge.value());
+        assertEquals(1.0, acceptedCounter.count());
+        assertEquals(1.0, flushedCounter.count());
+        assertEquals(0.0, rejectedCounter.count());
+
+        FunctionCounter slowCounter = simpleRegistry.find("utfp.slow.requests").functionCounter();
+        assertNotNull(slowCounter);
+        assertEquals(1.0, slowCounter.count());
+
+        List<String> poolNames = List.of(
+                ThreadPoolConfig.AI_SSE_EXECUTOR,
+                ThreadPoolConfig.INGEST_CONSUMER_EXECUTOR,
+                ThreadPoolConfig.ASYNC_AUDIT_EXECUTOR,
+                ThreadPoolConfig.ALERT_EVENT_EXECUTOR
+        );
+        for (String poolName : poolNames) {
+            Gauge active = simpleRegistry.find("utfp.threadpool.active").tag("pool", poolName).gauge();
+            Gauge max = simpleRegistry.find("utfp.threadpool.max").tag("pool", poolName).gauge();
+            Gauge qSize = simpleRegistry.find("utfp.threadpool.queue.size").tag("pool", poolName).gauge();
+            Gauge qCap = simpleRegistry.find("utfp.threadpool.queue.capacity").tag("pool", poolName).gauge();
+            assertNotNull(active, "missing active gauge for " + poolName);
+            assertNotNull(max, "missing max gauge for " + poolName);
+            assertNotNull(qSize, "missing queue size gauge for " + poolName);
+            assertNotNull(qCap, "missing queue capacity gauge for " + poolName);
+            assertTrue(Double.isFinite(active.value()) && active.value() >= 0.0);
+            assertTrue(Double.isFinite(max.value()) && max.value() >= 1.0);
+            assertTrue(Double.isFinite(qSize.value()) && qSize.value() >= 0.0);
+            assertTrue(Double.isFinite(qCap.value()) && qCap.value() >= 1.0);
+        }
+
+        // 验证 Prometheus scrape 输出包含全部 13 个精确指标名且无 _total_total、无 NaN
+        String scrape = prometheusRegistry.scrape();
+        assertFalse(scrape.contains("_total_total"), "Prometheus output must not contain _total_total:\n" + scrape);
+        assertFalse(scrape.contains("NaN"), "Prometheus output must not contain NaN:\n" + scrape);
+
+        List<String> expectedPrometheusMetrics = List.of(
+                "utfp_cache_hit_rate",
+                "utfp_cache_hits_total",
+                "utfp_cache_misses_total",
+                "utfp_cache_singleflight_coalesced_total",
+                "utfp_ingest_queue_size",
+                "utfp_ingest_accepted_total",
+                "utfp_ingest_flushed_total",
+                "utfp_ingest_rejected_total",
+                "utfp_threadpool_active",
+                "utfp_threadpool_max",
+                "utfp_threadpool_queue_size",
+                "utfp_threadpool_queue_capacity",
+                "utfp_slow_requests_total"
+        );
+        for (String metricName : expectedPrometheusMetrics) {
+            assertTrue(scrape.contains(metricName), "Missing Prometheus metric " + metricName + " in:\n" + scrape);
+        }
+        for (String poolName : poolNames) {
+            assertTrue(scrape.contains("pool=\"" + poolName + "\""), "Missing pool tag " + poolName);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void systemObservabilityEndpointMatchesSharedContract() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        Timer fastTimer = Timer.builder("http.server.requests")
+                .tag("uri", "/api/v1/dashboard/summary")
+                .register(meterRegistry);
+        fastTimer.record(10, TimeUnit.MILLISECONDS);
+        Timer slowerTimer = Timer.builder("http.server.requests")
+                .tag("uri", "/api/v1/stations")
+                .register(meterRegistry);
+        slowerTimer.record(30, TimeUnit.MILLISECONDS);
+
+        slowRequestTracker.record("1122334455667788", "GET", "/api/v1/dashboard/summary?secret=1", 200, 612L);
+
+        AlertEventBus alertEventBus = new AlertEventBus(cacheAndLockService, null, alertEventExecutor);
+        DeepSeekClient deepSeekClient = new DeepSeekClient("", "https://api.deepseek.com", "deepseek-chat", null);
+        CircuitBreakerRegistry cbRegistry = CircuitBreakerRegistry.ofDefaults();
+        RateLimiterRegistry rlRegistry = RateLimiterRegistry.ofDefaults();
+
+        SystemStatusController controller = new SystemStatusController(
+                cacheAndLockService,
+                alertEventBus,
+                deepSeekClient,
+                cbRegistry,
+                rlRegistry,
+                aiSseExecutor,
+                ingestConsumerExecutor,
+                asyncAuditExecutor,
+                alertEventExecutor,
+                trafficIngestService,
+                slowRequestTracker,
+                meterRegistry,
+                500L
+        );
+
+        MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, "a1b2c3d4e5f60718");
+        ApiResponse<Map<String, Object>> response = controller.observability();
+
+        assertEquals(200, response.getCode());
+        assertEquals("a1b2c3d4e5f60718", response.getTraceId());
+
+        Map<String, Object> data = response.getData();
+        assertNotNull(data);
+        assertEquals("a1b2c3d4e5f60718", data.get("traceId"));
+        assertNotNull(data.get("timestamp"));
+
+        // 1. jvm
+        Map<String, Object> jvm = (Map<String, Object>) data.get("jvm");
+        assertNotNull(jvm);
+        assertTrue(((Number) jvm.get("heapUsedMb")).doubleValue() > 0.0);
+        assertTrue(((Number) jvm.get("heapMaxMb")).doubleValue() > 0.0);
+        assertTrue(((Number) jvm.get("heapUsagePercent")).doubleValue() >= 0.0);
+        assertTrue(((Number) jvm.get("nonHeapUsedMb")).doubleValue() >= 0.0);
+        assertTrue(((Number) jvm.get("uptimeSeconds")).longValue() >= 0L);
+        assertTrue(((Number) jvm.get("availableProcessors")).intValue() >= 1);
+        assertTrue(((Number) jvm.get("systemCpuLoadPercent")).doubleValue() >= 0.0);
+        assertTrue(((Number) jvm.get("processCpuLoadPercent")).doubleValue() >= 0.0);
+        assertTrue(((Number) jvm.get("gcCount")).longValue() >= 0L);
+        assertTrue(((Number) jvm.get("gcTimeMs")).longValue() >= 0L);
+
+        // 2. http
+        Map<String, Object> http = (Map<String, Object>) data.get("http");
+        assertNotNull(http);
+        assertEquals(2L, http.get("totalRequests"));
+        assertEquals(20.0, ((Number) http.get("avgLatencyMs")).doubleValue(), 0.01);
+        assertEquals(30.0, ((Number) http.get("maxLatencyMs")).doubleValue(), 0.01);
+        assertEquals(500L, http.get("slowRequestThresholdMs"));
+        assertEquals(1L, http.get("slowRequestTotal"));
+
+        // 3. middleware + threadPools
+        Map<String, Object> middleware = (Map<String, Object>) data.get("middleware");
+        assertNotNull(middleware);
+        assertTrue(middleware.containsKey("aiEngine"));
+        assertEquals(false, middleware.get("aiConfigured"));
+        assertEquals("CAFFEINE_FALLBACK", middleware.get("cacheMode"));
+        assertEquals(false, middleware.get("redisOnline"));
+        assertEquals("LOCAL_ASYNC + WEBSOCKET", middleware.get("eventBusMode"));
+        assertEquals(0L, middleware.get("eventsPublished"));
+        assertTrue(middleware.containsKey("circuitBreakers"));
+        assertTrue(middleware.containsKey("deepseekRateLimitAvailable"));
+        assertTrue(middleware.containsKey("cacheMetrics"));
+
+        Map<String, Object> threadPools = (Map<String, Object>) middleware.get("threadPools");
+        assertNotNull(threadPools);
+        assertEquals(4, threadPools.size());
+        Map<String, Object> aiPool = (Map<String, Object>) threadPools.get(ThreadPoolConfig.AI_SSE_EXECUTOR);
+        assertNotNull(aiPool);
+        assertEquals(0, aiPool.get("active"));
+        assertEquals(0, aiPool.get("activeCount"));
+        assertEquals(4, aiPool.get("corePoolSize"));
+        assertEquals(12, aiPool.get("maxPoolSize"));
+        assertEquals(32, aiPool.get("queueCapacity"));
+        assertTrue(aiPool.containsKey("poolSize"));
+        assertTrue(aiPool.containsKey("queueSize"));
+        assertTrue(aiPool.containsKey("completedTaskCount"));
+
+        // 4. ingest
+        Map<String, Object> ingest = (Map<String, Object>) data.get("ingest");
+        assertNotNull(ingest);
+        assertEquals(0, ingest.get("queueSize"));
+        assertEquals(5000, ingest.get("queueCapacity"));
+        assertEquals(5000, ingest.get("availablePermits"));
+        assertEquals(0L, ingest.get("acceptedCount"));
+        assertEquals(0L, ingest.get("flushedCount"));
+        assertEquals(0L, ingest.get("deduplicatedCount"));
+        assertEquals(0L, ingest.get("failedCount"));
+        assertEquals(0L, ingest.get("rejectedCount"));
+        assertEquals(0L, ingest.get("batchFlushes"));
+
+        // 5. slowRequests (S11 确认无 queryString)
+        List<SlowRequestTracker.SlowRequestRecord> slowRequests =
+                (List<SlowRequestTracker.SlowRequestRecord>) data.get("slowRequests");
+        assertNotNull(slowRequests);
+        assertEquals(1, slowRequests.size());
+        assertEquals("1122334455667788", slowRequests.get(0).traceId());
+        assertEquals("GET", slowRequests.get(0).method());
+        assertEquals("/api/v1/dashboard/summary", slowRequests.get(0).uri());
+        assertEquals(200, slowRequests.get(0).status());
+        assertEquals(612L, slowRequests.get(0).elapsedMs());
+        assertNotNull(slowRequests.get(0).timestamp());
+
+        // 6. 验证旧 5 参兼容构造器仍可安全运行
+        SystemStatusController legacyController = new SystemStatusController(
+                cacheAndLockService, alertEventBus, deepSeekClient, cbRegistry, rlRegistry);
+        ApiResponse<Map<String, Object>> legacyResp = legacyController.observability();
+        assertEquals(200, legacyResp.getCode());
+        assertNotNull(legacyResp.getData().get("ingest"));
+    }
+
+    private static Object defaultPrimitiveReturn(Class<?> returnType) {
+        if (!returnType.isPrimitive()) {
+            return null;
+        }
+        if (returnType == boolean.class) return false;
+        if (returnType == byte.class) return (byte) 0;
+        if (returnType == short.class) return (short) 0;
+        if (returnType == int.class) return 0;
+        if (returnType == long.class) return 0L;
+        if (returnType == float.class) return 0f;
+        if (returnType == double.class) return 0d;
+        if (returnType == char.class) return '\0';
+        return null;
+    }
+}

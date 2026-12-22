@@ -347,6 +347,28 @@ public class CacheAndLockService {
         return globalEvictEpoch.get() + (keyEpoch != null ? keyEpoch.get() : 0L);
     }
 
+    public long getHitCount() {
+        return cacheHits.get();
+    }
+
+    public long getMissCount() {
+        return cacheMisses.get();
+    }
+
+    public long getDbLoadCount() {
+        return dbLoads.get();
+    }
+
+    public long getSingleFlightCoalescedCount() {
+        return singleFlightCoalesced.get();
+    }
+
+    public double getHitRatePercent() {
+        long hits = cacheHits.get();
+        long total = hits + cacheMisses.get();
+        return total > 0 ? Math.round((hits * 10000.0) / total) / 100.0 : 0.0;
+    }
+
     public Map<String, Object> getMetricsSnapshot() {
         long hits = cacheHits.get();
         long misses = cacheMisses.get();

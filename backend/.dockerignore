@@ -1,0 +1,7 @@
+target
+logs
+*.log
+*.log.gz
+.idea
+*.iml
+.env*

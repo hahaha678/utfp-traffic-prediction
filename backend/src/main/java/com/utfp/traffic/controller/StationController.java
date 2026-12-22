@@ -7,6 +7,7 @@ import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.TrafficRecord;
 import com.utfp.traffic.infra.AlertEventBus;
+import com.utfp.traffic.infra.AuditLog;
 import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.infra.Idempotent;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
@@ -125,6 +126,10 @@ public class StationController {
     @PostMapping("/stations")
     @PreAuthorize("hasRole('ADMIN')")
     @Idempotent(ttlSeconds = 10, message = "请勿重复创建卡口")
+    @AuditLog(
+            action = "CREATE_STATION",
+            target = "'新增卡口 #' + #result.data?.id + ' ' + #result.data?.stationName + '（' + #result.data?.stationCode + '）'"
+    )
     public ApiResponse<RoadStation> create(@RequestBody RoadStation station,
                                            Authentication auth,
                                            HttpServletRequest httpReq) {
@@ -144,13 +149,15 @@ public class StationController {
         stationMapper.insert(station);
         invalidateIngestStationCache();
         evictDashboardCache();
-        writeAuditLog(auth, httpReq, "CREATE_STATION",
-                String.format("新增卡口 #%d %s（%s）", station.getId(), station.getStationName(), station.getStationCode()));
         return ApiResponse.ok(station);
     }
 
     @PutMapping("/stations/{id}")
     @PreAuthorize("hasRole('ADMIN')")
+    @AuditLog(
+            action = "UPDATE_STATION",
+            target = "'更新卡口 #' + #id + ' ' + #result.data?.stationName + '（' + #result.data?.stationCode + '）'"
+    )
     public ApiResponse<RoadStation> update(@PathVariable Long id,
                                            @RequestBody RoadStation body,
                                            Authentication auth,
@@ -174,8 +181,6 @@ public class StationController {
         evictDashboardCache();
 
         RoadStation updated = stationMapper.selectById(id);
-        writeAuditLog(auth, httpReq, "UPDATE_STATION",
-                String.format("更新卡口 #%d %s（%s）", id, updated.getStationName(), updated.getStationCode()));
         return ApiResponse.ok(updated);
     }
 
@@ -226,6 +231,10 @@ public class StationController {
 
     @PostMapping("/records/import-csv")
     @PreAuthorize("hasRole('ADMIN')")
+    @AuditLog(
+            action = "IMPORT_CSV",
+            target = "'导入 ' + (#file?.originalFilename != null ? #file.originalFilename : 'upload.csv') + '：成功 ' + #result.data['imported'] + ' 条，跳过 ' + #result.data['skipped'] + ' 条，失败 ' + #result.data['failedRows'].size() + ' 条，触发预警 ' + #result.data['alertsCreated'] + ' 条'"
+    )
     public ApiResponse<Map<String, Object>> importCsv(@RequestParam("file") MultipartFile file,
                                                       Authentication auth,
                                                       HttpServletRequest httpReq) throws Exception {
@@ -348,10 +357,6 @@ public class StationController {
         if (counters.imported > 0 || counters.alertsCreated > 0) {
             evictDashboardCache();
         }
-        String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "upload.csv";
-        writeAuditLog(auth, httpReq, "IMPORT_CSV",
-                String.format("导入 %s：成功 %d 条，跳过 %d 条，失败 %d 条，触发预警 %d 条",
-                        fileName, counters.imported, counters.skipped, failedRows.size(), counters.alertsCreated));
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("imported", counters.imported);

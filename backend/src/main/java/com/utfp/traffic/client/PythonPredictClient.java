@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,6 +29,7 @@ import java.util.concurrent.TimeUnit;
  */
 @Component
 public class PythonPredictClient {
+    private static final Logger log = LoggerFactory.getLogger(PythonPredictClient.class);
     private static final DateTimeFormatter FULL_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter HM_FMT = DateTimeFormatter.ofPattern("HH:mm");
 
@@ -64,6 +68,8 @@ public class PythonPredictClient {
 
     public PredictResult predict(Long stationId, String modelName, int horizonSteps, List<Map<String, Object>> history) {
         if (circuitBreaker != null && !circuitBreaker.tryAcquirePermission()) {
+            log.warn("Python 短时预测熔断器处于开启状态，触发本地 EWMA 降级 (stationId={}, model={})",
+                    stationId, modelName);
             return fallbackEwma(horizonSteps, history);
         }
         long startNs = System.nanoTime();
@@ -75,10 +81,15 @@ public class PythonPredictClient {
             body.put("history", history);
 
             String json = objectMapper.writeValueAsString(body);
-            HttpRequest req = HttpRequest.newBuilder()
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(serviceUrl + "/predict/short-term"))
                     .timeout(Duration.ofMillis(timeoutMs))
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", "application/json");
+            String traceId = MDC.get("traceId");
+            if (traceId != null && !traceId.isBlank()) {
+                reqBuilder.header("X-Trace-Id", traceId);
+            }
+            HttpRequest req = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(json))
                     .build();
 
@@ -101,11 +112,17 @@ public class PythonPredictClient {
                     );
                 }
             }
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            log.warn("Python 短时预测返回异常响应 (status={})，触发本地 EWMA 降级 (stationId={}, model={}, elapsedMs={}ms)",
+                    resp.statusCode(), stationId, modelName, elapsedMs);
             if (circuitBreaker != null) {
                 circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS,
                         new IllegalStateException("HTTP " + resp.statusCode()));
             }
         } catch (Exception ex) {
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            log.warn("Python 短时预测调用失败 ({}: {})，触发本地 EWMA 降级 (stationId={}, model={}, elapsedMs={}ms)",
+                    ex.getClass().getSimpleName(), ex.getMessage(), stationId, modelName, elapsedMs);
             if (circuitBreaker != null) {
                 circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS, ex);
             }
@@ -124,6 +141,7 @@ public class PythonPredictClient {
         long startNs = System.nanoTime();
         List<Double> safeNeighbors = neighborFlows == null ? List.of() : neighborFlows;
         if (circuitBreaker != null && !circuitBreaker.tryAcquirePermission()) {
+            log.warn("Python 双模型对比预测熔断器处于开启状态，触发本地 EWMA 降级 (stationId={})", stationId);
             return fallbackCompare(horizonSteps, history, safeNeighbors, 0);
         }
         try {
@@ -134,10 +152,15 @@ public class PythonPredictClient {
             body.put("neighbor_flows", safeNeighbors);
 
             String json = objectMapper.writeValueAsString(body);
-            HttpRequest req = HttpRequest.newBuilder()
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(serviceUrl + "/predict/compare"))
                     .timeout(Duration.ofMillis(timeoutMs))
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", "application/json");
+            String traceId = MDC.get("traceId");
+            if (traceId != null && !traceId.isBlank()) {
+                reqBuilder.header("X-Trace-Id", traceId);
+            }
+            HttpRequest req = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(json))
                     .build();
 
@@ -154,11 +177,17 @@ public class PythonPredictClient {
                     return new CompareResult(mlp, ewma, false, elapsedMs);
                 }
             }
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            log.warn("Python 双模型对比预测返回异常响应 (status={})，触发本地对比降级 (stationId={}, elapsedMs={}ms)",
+                    resp.statusCode(), stationId, elapsedMs);
             if (circuitBreaker != null) {
                 circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS,
                         new IllegalStateException("HTTP " + resp.statusCode()));
             }
         } catch (Exception ex) {
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            log.warn("Python 双模型对比预测调用失败 ({}: {})，触发本地对比降级 (stationId={}, elapsedMs={}ms)",
+                    ex.getClass().getSimpleName(), ex.getMessage(), stationId, elapsedMs);
             if (circuitBreaker != null) {
                 circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS, ex);
             }

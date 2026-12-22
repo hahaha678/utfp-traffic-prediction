@@ -1,5 +1,8 @@
 package com.utfp.traffic.common;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.slf4j.MDC;
+
 import java.time.OffsetDateTime;
 
 public class ApiResponse<T> {
@@ -7,6 +10,8 @@ public class ApiResponse<T> {
     private String message;
     private T data;
     private String timestamp;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String traceId;
 
     public ApiResponse() {}
 
@@ -15,6 +20,8 @@ public class ApiResponse<T> {
         this.message = message;
         this.data = data;
         this.timestamp = OffsetDateTime.now().toString();
+        String currentTraceId = MDC.get("traceId");
+        this.traceId = (currentTraceId == null || currentTraceId.isBlank()) ? null : currentTraceId;
     }
 
     public static <T> ApiResponse<T> ok(T data) {
@@ -33,4 +40,6 @@ public class ApiResponse<T> {
     public void setData(T data) { this.data = data; }
     public String getTimestamp() { return timestamp; }
     public void setTimestamp(String timestamp) { this.timestamp = timestamp; }
+    public String getTraceId() { return traceId; }
+    public void setTraceId(String traceId) { this.traceId = traceId; }
 }

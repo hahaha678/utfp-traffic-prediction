@@ -6,7 +6,16 @@
         <span>济南路网运行态势实时监测</span>
       </div>
       <div class="toolbar-actions">
-        <div v-if="mwStatus" class="mw-badges">
+        <div
+          v-if="mwStatus"
+          class="mw-badges is-clickable"
+          role="button"
+          tabindex="0"
+          title="点击打开系统运行态监控抽屉"
+          @click="openMonitorDrawer"
+          @keydown.enter.prevent="openMonitorDrawer"
+          @keydown.space.prevent="openMonitorDrawer"
+        >
           <el-tag size="small" type="primary" effect="plain">{{ mwStatus.aiEngine }}</el-tag>
           <el-tag size="small" :type="mwStatus.redisOnline ? 'success' : 'info'" effect="plain">
             缓存：{{ mwStatus.redisOnline ? 'Redis' : 'Caffeine 降级' }}
@@ -32,6 +41,14 @@
             </el-tag>
           </el-tooltip>
         </div>
+        <el-button
+          size="small"
+          type="primary"
+          class="monitor-trigger-btn"
+          @click="openMonitorDrawer"
+        >
+          📊 运行监控
+        </el-button>
         <el-button size="small" class="theme-toggle-btn" @click="toggleTheme">
           {{ isDark ? '☀ 切换浅色办公' : '🌙 切换深色大屏' }}
         </el-button>
@@ -199,6 +216,8 @@
       </template>
       <div ref="rankRef" style="height: 260px; width: 100%"></div>
     </el-card>
+
+    <SystemMonitorDrawer v-model="monitorDrawerVisible" :is-dark="isDark" />
   </div>
 </template>
 
@@ -209,6 +228,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import * as echarts from 'echarts'
 import jinanGeo from '../assets/geo/jinan.json'
 import http from '../api/http'
+import SystemMonitorDrawer from '../components/SystemMonitorDrawer.vue'
 
 echarts.registerMap('jinan', jinanGeo)
 
@@ -217,6 +237,7 @@ const WS_REFRESH_DEBOUNCE_MS = 300
 const router = useRouter()
 
 const isDark = ref(localStorage.getItem(THEME_KEY) === 'dark')
+const monitorDrawerVisible = ref(false)
 const summary = ref({})
 const mwStatus = ref(null)
 const stations = ref([])
@@ -536,6 +557,10 @@ async function resetSimulator() {
   } finally {
     simResetLoading.value = false
   }
+}
+
+function openMonitorDrawer() {
+  monitorDrawerVisible.value = true
 }
 
 function toggleTheme() {
@@ -1269,6 +1294,33 @@ onUnmounted(() => {
 .theme-dark .meta b { color: #f1f5f9; }
 .toolbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .mw-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mw-badges.is-clickable {
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+.mw-badges.is-clickable:hover {
+  background: rgba(37, 99, 235, 0.06);
+  border-color: rgba(37, 99, 235, 0.22);
+}
+.theme-dark .mw-badges.is-clickable:hover {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.32);
+}
+.monitor-trigger-btn {
+  font-weight: 600;
+}
+.theme-dark :deep(.monitor-trigger-btn) {
+  background: linear-gradient(135deg, #0284c7, #2563eb);
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+.theme-dark :deep(.monitor-trigger-btn:hover) {
+  background: linear-gradient(135deg, #0ea5e9, #3b82f6);
+  border-color: #7dd3fc;
+}
 .quick-jumps {
   display: flex;
   gap: 12px;

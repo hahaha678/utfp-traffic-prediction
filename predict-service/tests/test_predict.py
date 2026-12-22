@@ -15,20 +15,25 @@ if SERVICE_ROOT not in sys.path:
 from main import app  # noqa: E402
 
 HH_MM_RE = re.compile(r"^\d{2}:\d{2}$")
+HEX_16_RE = re.compile(r"\A[0-9a-f]{16}\Z")
 
 
 def _asgi_request(
     method: str,
     path: str,
     json_body: Optional[Dict[str, Any]] = None,
-) -> Tuple[int, Dict[str, Any]]:
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
     """Invoke the FastAPI ASGI app directly without requiring httpx or pytest."""
     body_bytes = b""
-    headers = [(b"host", b"testserver")]
+    raw_headers = [(b"host", b"testserver")]
     if json_body is not None:
         body_bytes = json.dumps(json_body).encode("utf-8")
-        headers.append((b"content-type", b"application/json"))
-        headers.append((b"content-length", str(len(body_bytes)).encode("ascii")))
+        raw_headers.append((b"content-type", b"application/json"))
+        raw_headers.append((b"content-length", str(len(body_bytes)).encode("ascii")))
+    if headers:
+        for key, value in headers.items():
+            raw_headers.append((key.lower().encode("latin-1"), value.encode("utf-8")))
 
     scope = {
         "type": "http",
@@ -39,13 +44,14 @@ def _asgi_request(
         "path": path,
         "raw_path": path.encode("ascii"),
         "query_string": b"",
-        "headers": headers,
+        "headers": raw_headers,
         "client": ("127.0.0.1", 12345),
         "server": ("testserver", 80),
     }
 
     sent = False
     status_code = 500
+    response_headers: Dict[str, str] = {}
     response_chunks: List[bytes] = []
 
     async def receive() -> Dict[str, Any]:
@@ -59,6 +65,8 @@ def _asgi_request(
         nonlocal status_code
         if message["type"] == "http.response.start":
             status_code = message["status"]
+            for k, v in message.get("headers", []):
+                response_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
         elif message["type"] == "http.response.body":
             chunk = message.get("body", b"")
             if chunk:
@@ -67,7 +75,7 @@ def _asgi_request(
     asyncio.run(app(scope, receive, send))
     raw_text = b"".join(response_chunks).decode("utf-8")
     payload = json.loads(raw_text) if raw_text else {}
-    return status_code, payload
+    return status_code, payload, response_headers
 
 
 def _make_history(
@@ -106,7 +114,7 @@ class PredictServiceTest(unittest.TestCase):
             self.assertGreaterEqual(pt["flow"], 0)
 
     def test_health(self) -> None:
-        status, body = _asgi_request("GET", "/health")
+        status, body, _ = _asgi_request("GET", "/health")
         self.assertEqual(status, 200)
         self.assertEqual(body.get("status"), "UP")
         self.assertEqual(body.get("service"), "utfp-predict-service")
@@ -114,7 +122,7 @@ class PredictServiceTest(unittest.TestCase):
     def test_short_term_mlp_nn_and_ewma(self) -> None:
         history = _make_history(count=36, step_minutes=15)
         for model_name in ("MLP_NN", "EWMA"):
-            status, body = _asgi_request(
+            status, body, _ = _asgi_request(
                 "POST",
                 "/predict/short-term",
                 {
@@ -134,7 +142,7 @@ class PredictServiceTest(unittest.TestCase):
 
     def test_compare_without_neighbor_flows(self) -> None:
         history = _make_history(count=36, step_minutes=15)
-        status, body = _asgi_request(
+        status, body, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -165,7 +173,7 @@ class PredictServiceTest(unittest.TestCase):
     def test_compare_with_aligned_neighbor_flows(self) -> None:
         history = _make_history(count=36, step_minutes=15)
         aligned_neighbors = [round(p["flow"] * 1.12 + 40.0, 1) for p in history]
-        status, body = _asgi_request(
+        status, body, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -184,7 +192,7 @@ class PredictServiceTest(unittest.TestCase):
 
     def test_compare_with_short_list_neighbor_flows(self) -> None:
         history = _make_history(count=36, step_minutes=15)
-        status_high, body_high = _asgi_request(
+        status_high, body_high, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -194,7 +202,7 @@ class PredictServiceTest(unittest.TestCase):
                 "neighbor_flows": [1850.0, 2050.0, 1920.0],
             },
         )
-        status_low, body_low = _asgi_request(
+        status_low, body_low, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -217,7 +225,7 @@ class PredictServiceTest(unittest.TestCase):
 
     def test_compare_short_history_fallback(self) -> None:
         history = _make_history(count=10, step_minutes=10)
-        status, body = _asgi_request(
+        status, body, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -239,7 +247,7 @@ class PredictServiceTest(unittest.TestCase):
 
     def test_compare_validation_error_short_history(self) -> None:
         for endpoint in ("/predict/short-term", "/predict/compare"):
-            status, body = _asgi_request(
+            status, body, _ = _asgi_request(
                 "POST",
                 endpoint,
                 {
@@ -250,7 +258,7 @@ class PredictServiceTest(unittest.TestCase):
             )
             self.assertEqual(status, 400, f"{endpoint} expected 400, got {status}: {body}")
 
-        status_empty, _ = _asgi_request(
+        status_empty, _, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -268,7 +276,7 @@ class PredictServiceTest(unittest.TestCase):
             {"time": "2026-12-20 08:15:00", "flow": 600.0},
             {"time": "2026-12-20 08:15:00", "flow": 600.0},
         ]
-        status, body = _asgi_request(
+        status, body, _ = _asgi_request(
             "POST",
             "/predict/compare",
             {
@@ -282,6 +290,66 @@ class PredictServiceTest(unittest.TestCase):
         self.assertEqual(times, ["08:30", "08:45", "09:00"])
         self._assert_metrics_valid(body["mlp_nn"]["metrics"])
         self._assert_metrics_valid(body["ewma"]["metrics"])
+
+    def test_trace_id_passthrough_and_logging(self) -> None:
+        trace_id = "trace_AbC-0123456789"
+        with self.assertLogs("utfp.predict", level="INFO") as captured:
+            status, body, resp_headers = _asgi_request(
+                "GET",
+                "/health",
+                headers={"X-Trace-Id": trace_id},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(body.get("status"), "UP")
+        self.assertEqual(resp_headers.get("x-trace-id"), trace_id)
+        joined_logs = "\n".join(captured.output)
+        self.assertIn(f"[trace={trace_id}]", joined_logs)
+        self.assertIn("method=GET", joined_logs)
+        self.assertIn("path=/health", joined_logs)
+        self.assertIn("status=200", joined_logs)
+        self.assertIn("elapsed_ms=", joined_logs)
+
+    def test_trace_id_sanitizes_crlf_and_illegal_chars(self) -> None:
+        invalid_values = [
+            "abc123\r\nFAKE_INJECTED_LOG",
+            "abc123\n",
+            "invalid trace!@#",
+            "a" * 65,
+            "",
+        ]
+        for bad_trace_id in invalid_values:
+            with self.assertLogs("utfp.predict", level="INFO") as captured:
+                status, _, resp_headers = _asgi_request(
+                    "GET",
+                    "/health",
+                    headers={"X-Trace-Id": bad_trace_id},
+                )
+            self.assertEqual(status, 200)
+            actual_trace_id = resp_headers.get("x-trace-id", "")
+            self.assertRegex(actual_trace_id, HEX_16_RE)
+            self.assertNotEqual(actual_trace_id, bad_trace_id)
+            joined_logs = "\n".join(captured.output)
+            self.assertIn(f"[trace={actual_trace_id}]", joined_logs)
+            self.assertNotIn("FAKE_INJECTED_LOG", joined_logs)
+            for record in captured.records:
+                msg = record.getMessage()
+                self.assertNotIn("\r", msg)
+                self.assertNotIn("\n", msg)
+
+    def test_trace_id_generated_when_missing(self) -> None:
+        with self.assertLogs("utfp.predict", level="INFO") as captured1:
+            status1, _, resp_headers1 = _asgi_request("GET", "/health")
+        with self.assertLogs("utfp.predict", level="INFO") as captured2:
+            status2, _, resp_headers2 = _asgi_request("GET", "/health")
+        self.assertEqual(status1, 200)
+        self.assertEqual(status2, 200)
+        trace_id1 = resp_headers1.get("x-trace-id", "")
+        trace_id2 = resp_headers2.get("x-trace-id", "")
+        self.assertRegex(trace_id1, HEX_16_RE)
+        self.assertRegex(trace_id2, HEX_16_RE)
+        self.assertNotEqual(trace_id1, trace_id2)
+        self.assertIn(f"[trace={trace_id1}]", "\n".join(captured1.output))
+        self.assertIn(f"[trace={trace_id2}]", "\n".join(captured2.output))
 
 
 if __name__ == "__main__":

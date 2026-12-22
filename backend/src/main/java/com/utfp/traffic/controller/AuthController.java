@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
+import com.utfp.traffic.infra.AuditLog;
 import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.infra.RateLimit;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
@@ -95,6 +96,11 @@ public class AuthController {
         ));
     }
 
+    @AuditLog(
+            action = "LOGOUT",
+            target = "'安全退出并吊销 JWT:' + #authentication.principal.username()",
+            condition = "#authentication != null && #authentication.principal instanceof T(com.utfp.traffic.security.JwtAuthFilter$LoginUser)"
+    )
     @PostMapping("/auth/logout")
     public ApiResponse<Map<String, Object>> logout(HttpServletRequest httpReq, Authentication authentication) {
         String header = httpReq.getHeader("Authorization");
@@ -110,10 +116,6 @@ public class AuthController {
                 }
             } catch (Exception ignored) {}
             cacheAndLockService.blacklistToken(token, ttl);
-        }
-        if (authentication != null && authentication.getPrincipal() instanceof JwtAuthFilter.LoginUser principal) {
-            recordAudit(principal.userId(), "LOGOUT", "安全退出并吊销 JWT:" + principal.username(),
-                    httpReq != null ? httpReq.getRemoteAddr() : "unknown");
         }
         return ApiResponse.ok(Map.of("revoked", true, "cacheMode", cacheAndLockService.getCacheMode()));
     }

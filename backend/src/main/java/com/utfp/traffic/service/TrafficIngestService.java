@@ -214,6 +214,22 @@ public class TrafficIngestService {
         }
     }
 
+    public int getPendingQueueSize() {
+        return getPendingSize();
+    }
+
+    public long getAcceptedTotal() {
+        return acceptedCount.get();
+    }
+
+    public long getFlushedTotal() {
+        return flushedCount.get();
+    }
+
+    public long getRejectedTotal() {
+        return rejectedCount.get();
+    }
+
     /**
      * 返回实时上报管道统计指标（匹配 benchmark_concurrency.py 与运维观测口径）。
      */

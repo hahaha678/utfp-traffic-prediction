@@ -6,6 +6,7 @@ import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.PredictionTask;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
+import com.utfp.traffic.infra.AuditLog;
 import com.utfp.traffic.infra.Idempotent;
 import com.utfp.traffic.infra.UserAuthCacheService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
@@ -110,6 +111,10 @@ public class UserController {
 
     @Operation(summary = "新增系统用户", description = "校验用户名唯一性与密码长度，使用 BCrypt 加密入库并写入审计日志")
     @Idempotent
+    @AuditLog(
+            action = "CREATE_USER",
+            target = "'新增用户 #' + (#result.data.id() != null ? #result.data.id() : 0) + ' ' + #result.data.username() + '（角色=' + #result.data.role() + '，状态=' + (#result.data.status() == 1 ? '启用' : '停用') + '）'"
+    )
     @PostMapping
     public ApiResponse<UserVO> create(@RequestBody CreateUserRequest req,
                                       Authentication auth,
@@ -162,16 +167,14 @@ public class UserController {
             userAuthCacheService.evict(saved.getId());
         }
 
-        writeAuditLog(auth, httpReq, "CREATE_USER",
-                String.format("新增用户 #%s %s（角色=%s，状态=%s）",
-                        saved.getId() != null ? saved.getId() : 0L,
-                        saved.getUsername(),
-                        saved.getRole(),
-                        Integer.valueOf(1).equals(saved.getStatus()) ? "启用" : "停用"));
         return ApiResponse.ok(toVO(saved));
     }
 
     @Operation(summary = "编辑用户信息", description = "支持局部更新真实姓名、角色与状态，内置当前管理员自保护与唯一启用管理员保护")
+    @AuditLog(
+            action = "UPDATE_USER",
+            target = "'更新用户 #' + #id + ' ' + #result.data.username() + '（角色=' + #result.data.role() + '，状态=' + (#result.data.status() == 1 ? '启用' : '停用') + '）'"
+    )
     @PutMapping("/{id}")
     public ApiResponse<UserVO> update(@PathVariable Long id,
                                       @RequestBody UpdateUserRequest req,
@@ -239,16 +242,14 @@ public class UserController {
             updated = existing;
         }
 
-        writeAuditLog(auth, httpReq, "UPDATE_USER",
-                String.format("更新用户 #%d %s（角色=%s，状态=%s）",
-                        id,
-                        updated.getUsername(),
-                        updated.getRole(),
-                        Integer.valueOf(1).equals(updated.getStatus()) ? "启用" : "停用"));
         return ApiResponse.ok(toVO(updated));
     }
 
     @Operation(summary = "重置用户密码", description = "校验新密码长度（>=6位）并使用 BCrypt 加密更新，同时写入审计日志")
+    @AuditLog(
+            action = "RESET_USER_PASSWORD",
+            target = "'重置用户 #' + #id + ' 的登录密码'"
+    )
     @PutMapping("/{id}/reset-password")
     public ApiResponse<Void> resetPassword(@PathVariable Long id,
                                            @RequestBody ResetPasswordRequest req,
@@ -265,8 +266,6 @@ public class UserController {
         existing.setPasswordHash(passwordEncoder.encode(req.newPassword()));
         userMapper.updateById(existing);
 
-        writeAuditLog(auth, httpReq, "RESET_USER_PASSWORD",
-                String.format("重置用户 #%d %s 的登录密码", id, existing.getUsername()));
         return ApiResponse.ok(null);
     }
 

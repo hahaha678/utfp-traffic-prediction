@@ -18,6 +18,8 @@ public class ThreadPoolConfig {
     public static final String ASYNC_AUDIT_EXECUTOR = "asyncAuditExecutor";
     public static final String ALERT_EVENT_EXECUTOR = "alertEventExecutor";
 
+    private final MdcTaskDecorator mdcTaskDecorator = new MdcTaskDecorator();
+
     @Bean(name = AI_SSE_EXECUTOR)
     public ThreadPoolTaskExecutor aiSseExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
@@ -25,6 +27,7 @@ public class ThreadPoolConfig {
         executor.setMaxPoolSize(12);
         executor.setQueueCapacity(32);
         executor.setThreadNamePrefix("utfp-ai-sse-");
+        executor.setTaskDecorator(mdcTaskDecorator);
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(15);
@@ -39,6 +42,7 @@ public class ThreadPoolConfig {
         executor.setMaxPoolSize(1);
         executor.setQueueCapacity(64);
         executor.setThreadNamePrefix("utfp-ingest-");
+        executor.setTaskDecorator(mdcTaskDecorator);
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(20);
@@ -53,6 +57,7 @@ public class ThreadPoolConfig {
         executor.setMaxPoolSize(4);
         executor.setQueueCapacity(200);
         executor.setThreadNamePrefix("utfp-audit-");
+        executor.setTaskDecorator(mdcTaskDecorator);
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardOldestPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(10);
@@ -67,6 +72,7 @@ public class ThreadPoolConfig {
         executor.setMaxPoolSize(4);
         executor.setQueueCapacity(128);
         executor.setThreadNamePrefix("utfp-alert-evt-");
+        executor.setTaskDecorator(mdcTaskDecorator);
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardOldestPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(10);

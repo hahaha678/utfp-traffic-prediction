@@ -10,6 +10,8 @@ import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.infra.AlertEventBus;
+import com.utfp.traffic.infra.AuditLog;
+import com.utfp.traffic.infra.AuditLogAspect;
 import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.infra.Idempotent;
 import com.utfp.traffic.infra.RateLimit;
@@ -22,6 +24,7 @@ import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.service.AsyncAuditLogService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,10 +32,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -94,12 +101,25 @@ class AlertOptimisticLockTest {
         aiSseExecutor = new ControlledSseExecutor();
         asyncAuditLogService = new RecordingAsyncAuditLogService(auditLogMapper);
 
-        controller = new AlertController(
+        AlertController rawController = new AlertController(
                 alertMapper, stationMapper, recordMapper, auditLogMapper,
                 userMapper, deepSeekClient, cacheAndLockService, alertEventBus,
                 aiSseExecutor, asyncAuditLogService);
+        AspectJProxyFactory proxyFactory = new AspectJProxyFactory(rawController);
+        proxyFactory.setProxyTargetClass(true);
+        proxyFactory.addAspect(new AuditLogAspect(asyncAuditLogService));
+        controller = proxyFactory.getProxy();
+
         JwtAuthFilter.LoginUser principal = new JwtAuthFilter.LoginUser(1L, "admin", "ADMIN");
         dispatcherAuth = new UsernamePasswordAuthenticationToken(principal, null, List.of());
+        SecurityContextHolder.getContext().setAuthentication(dispatcherAuth);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(httpReq));
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+        RequestContextHolder.resetRequestAttributes();
     }
 
     @Test
@@ -335,10 +355,16 @@ class AlertOptimisticLockTest {
         Method handleMethod = AlertController.class.getMethod(
                 "handle", Long.class, AlertController.HandleAlertReq.class, Authentication.class, HttpServletRequest.class);
         assertNotNull(handleMethod.getAnnotation(Idempotent.class));
+        AuditLog handleAudit = handleMethod.getAnnotation(AuditLog.class);
+        assertNotNull(handleAudit);
+        assertEquals("HANDLE_ALERT", handleAudit.action());
 
         Method createUserMethod = UserController.class.getMethod(
                 "create", UserController.CreateUserRequest.class, Authentication.class, HttpServletRequest.class);
         assertNotNull(createUserMethod.getAnnotation(Idempotent.class));
+        AuditLog createUserAudit = createUserMethod.getAnnotation(AuditLog.class);
+        assertNotNull(createUserAudit);
+        assertEquals("CREATE_USER", createUserAudit.action());
 
         Method loginMethod = AuthController.class.getMethod(
                 "login", AuthController.LoginRequest.class, HttpServletRequest.class);

@@ -12,6 +12,7 @@ import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.entity.TrafficRecord;
 import com.utfp.traffic.infra.AlertEventBus;
+import com.utfp.traffic.infra.AuditLog;
 import com.utfp.traffic.infra.CacheAndLockService;
 import com.utfp.traffic.infra.Idempotent;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
@@ -467,6 +468,7 @@ public class AlertController {
     }
 
     @Idempotent
+    @AuditLog(action = "HANDLE_ALERT", target = "'完结预警工单 #' + #id")
     @PutMapping("/{id}/handle")
     public ApiResponse<CongestionAlert> handle(@PathVariable Long id,
                                                @Valid @RequestBody HandleAlertReq req,
@@ -497,9 +499,6 @@ public class AlertController {
         RoadStation st = stationMapper.selectById(alert.getStationId());
         alertEventBus.publishAlertEvent("ALERT_HANDLED", alert.getId(), alert.getStationId(),
                 st != null ? st.getStationName() : "", "工单已完结：" + req.handleNote());
-
-        recordAudit(user.userId(), "HANDLE_ALERT", "完结预警工单 #" + id,
-                httpReq != null ? httpReq.getRemoteAddr() : "unknown");
 
         return ApiResponse.ok(alert);
     }

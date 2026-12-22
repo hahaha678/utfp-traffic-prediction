@@ -1,17 +1,61 @@
+import logging
+import re
+import secrets
 import time
 from datetime import datetime, timedelta
 from typing import List, Literal, Optional
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from models.ewma_model import predict_ewma
 from models.mlp_nn_model import predict_neural_network
 
+TRACE_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+
+logger = logging.getLogger("utfp.predict")
+if not logger.handlers:
+    _stream_handler = logging.StreamHandler()
+    _stream_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    )
+    logger.addHandler(_stream_handler)
+logger.setLevel(logging.INFO)
+
+
+def _resolve_trace_id(raw_trace_id: Optional[str]) -> str:
+    if raw_trace_id and TRACE_ID_PATTERN.fullmatch(raw_trace_id):
+        return raw_trace_id
+    return secrets.token_hex(8)
+
+
 app = FastAPI(
     title="UTFP Short-term Traffic Prediction Service",
     description="城市交通流量短时预测微服务（支持轻量时序神经网络 MLP_NN/LSTM 与 EWMA 指数平滑对比）",
-    version="1.2.0",
+    version="2.0.0",
 )
+
+
+@app.middleware("http")
+async def trace_id_middleware(request: Request, call_next):
+    trace_id = _resolve_trace_id(request.headers.get("x-trace-id"))
+    request.state.trace_id = trace_id
+    t0 = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Trace-Id"] = trace_id
+        return response
+    finally:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        logger.info(
+            "[trace=%s] method=%s path=%s status=%d elapsed_ms=%d",
+            trace_id,
+            request.method,
+            request.url.path,
+            status_code,
+            elapsed_ms,
+        )
 
 
 class HistoryPoint(BaseModel):
