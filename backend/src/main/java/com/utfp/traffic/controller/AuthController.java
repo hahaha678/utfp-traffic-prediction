@@ -5,15 +5,18 @@ import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.RateLimit;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.security.JwtUtil;
+import com.utfp.traffic.service.AsyncAuditLogService;
 import io.jsonwebtoken.Claims;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
@@ -31,15 +34,25 @@ public class AuthController {
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
     private final CacheAndLockService cacheAndLockService;
+    private final AsyncAuditLogService asyncAuditLogService;
 
     public AuthController(SysUserMapper userMapper, SysAuditLogMapper auditLogMapper,
                           PasswordEncoder passwordEncoder, JwtUtil jwtUtil,
                           CacheAndLockService cacheAndLockService) {
+        this(userMapper, auditLogMapper, passwordEncoder, jwtUtil, cacheAndLockService, null);
+    }
+
+    @Autowired
+    public AuthController(SysUserMapper userMapper, SysAuditLogMapper auditLogMapper,
+                          PasswordEncoder passwordEncoder, JwtUtil jwtUtil,
+                          CacheAndLockService cacheAndLockService,
+                          AsyncAuditLogService asyncAuditLogService) {
         this.userMapper = userMapper;
         this.auditLogMapper = auditLogMapper;
         this.passwordEncoder = passwordEncoder;
         this.jwtUtil = jwtUtil;
         this.cacheAndLockService = cacheAndLockService;
+        this.asyncAuditLogService = asyncAuditLogService;
     }
 
     @GetMapping("/health")
@@ -47,6 +60,7 @@ public class AuthController {
         return ApiResponse.ok(Map.of("status", "UP", "service", "utfp-backend"));
     }
 
+    @RateLimit(dimension = RateLimit.Dimension.IP, maxRequests = 20, windowSeconds = 60, key = "auth:login")
     @PostMapping("/auth/login")
     public ApiResponse<Map<String, Object>> login(@Valid @RequestBody LoginRequest req, HttpServletRequest httpReq) {
         SysUser user = userMapper.selectOne(new LambdaQueryWrapper<SysUser>().eq(SysUser::getUsername, req.username()));
@@ -55,12 +69,8 @@ public class AuthController {
         }
         String token = jwtUtil.generateToken(user.getId(), user.getUsername(), user.getRole());
 
-        SysAuditLog log = new SysAuditLog();
-        log.setUserId(user.getId());
-        log.setAction("LOGIN");
-        log.setTarget("用户登录:" + user.getUsername());
-        log.setClientIp(httpReq.getRemoteAddr());
-        auditLogMapper.insert(log);
+        recordAudit(user.getId(), "LOGIN", "用户登录:" + user.getUsername(),
+                httpReq != null ? httpReq.getRemoteAddr() : "unknown");
 
         return ApiResponse.ok(Map.of(
                 "token", token,
@@ -102,14 +112,25 @@ public class AuthController {
             cacheAndLockService.blacklistToken(token, ttl);
         }
         if (authentication != null && authentication.getPrincipal() instanceof JwtAuthFilter.LoginUser principal) {
-            SysAuditLog log = new SysAuditLog();
-            log.setUserId(principal.userId());
-            log.setAction("LOGOUT");
-            log.setTarget("安全退出并吊销 JWT:" + principal.username());
-            log.setClientIp(httpReq.getRemoteAddr());
-            auditLogMapper.insert(log);
+            recordAudit(principal.userId(), "LOGOUT", "安全退出并吊销 JWT:" + principal.username(),
+                    httpReq != null ? httpReq.getRemoteAddr() : "unknown");
         }
         return ApiResponse.ok(Map.of("revoked", true, "cacheMode", cacheAndLockService.getCacheMode()));
+    }
+
+    private void recordAudit(Long userId, String action, String target, String clientIp) {
+        if (asyncAuditLogService != null) {
+            asyncAuditLogService.recordAsync(userId, action, target, clientIp);
+            return;
+        }
+        if (auditLogMapper != null) {
+            SysAuditLog audit = new SysAuditLog();
+            audit.setUserId(userId);
+            audit.setAction(action);
+            audit.setTarget(target);
+            audit.setClientIp(clientIp);
+            auditLogMapper.insert(audit);
+        }
     }
 
     public record LoginRequest(@NotBlank String username, @NotBlank String password) {}

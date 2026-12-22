@@ -1,8 +1,11 @@
 package com.utfp.traffic.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.utfp.traffic.client.DeepSeekClient;
 import com.utfp.traffic.common.ApiResponse;
+import com.utfp.traffic.common.ConflictException;
+import com.utfp.traffic.config.ThreadPoolConfig;
 import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.SysAuditLog;
@@ -10,19 +13,24 @@ import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.entity.TrafficRecord;
 import com.utfp.traffic.infra.AlertEventBus;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.Idempotent;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
+import com.utfp.traffic.service.AsyncAuditLogService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -32,6 +40,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @Tag(name = "5. 拥堵预警与 DeepSeek AI 调度副驾驶", description = "预警工单查询、主动派单、DeepSeek SSE 疏导预案与处置闭环")
@@ -48,11 +57,28 @@ public class AlertController {
     private final DeepSeekClient deepSeekClient;
     private final CacheAndLockService cacheAndLockService;
     private final AlertEventBus alertEventBus;
+    private final ThreadPoolTaskExecutor aiSseExecutor;
+    private final AsyncAuditLogService asyncAuditLogService;
 
     public AlertController(CongestionAlertMapper alertMapper, RoadStationMapper stationMapper,
                            TrafficRecordMapper recordMapper, SysAuditLogMapper auditLogMapper,
                            SysUserMapper userMapper, DeepSeekClient deepSeekClient,
                            CacheAndLockService cacheAndLockService, AlertEventBus alertEventBus) {
+        this(alertMapper, stationMapper, recordMapper, auditLogMapper, userMapper,
+                deepSeekClient, cacheAndLockService, alertEventBus, null, null);
+    }
+
+    @Autowired
+    public AlertController(CongestionAlertMapper alertMapper,
+                           RoadStationMapper stationMapper,
+                           TrafficRecordMapper recordMapper,
+                           SysAuditLogMapper auditLogMapper,
+                           SysUserMapper userMapper,
+                           DeepSeekClient deepSeekClient,
+                           CacheAndLockService cacheAndLockService,
+                           AlertEventBus alertEventBus,
+                           @Qualifier(ThreadPoolConfig.AI_SSE_EXECUTOR) ThreadPoolTaskExecutor aiSseExecutor,
+                           AsyncAuditLogService asyncAuditLogService) {
         this.alertMapper = alertMapper;
         this.stationMapper = stationMapper;
         this.recordMapper = recordMapper;
@@ -61,6 +87,8 @@ public class AlertController {
         this.deepSeekClient = deepSeekClient;
         this.cacheAndLockService = cacheAndLockService;
         this.alertEventBus = alertEventBus;
+        this.aiSseExecutor = aiSseExecutor;
+        this.asyncAuditLogService = asyncAuditLogService;
     }
 
     @GetMapping
@@ -133,14 +161,19 @@ public class AlertController {
             m.put("handleNote", a.getHandleNote());
             m.put("createdAt", a.getCreatedAt());
             m.put("handledAt", a.getHandledAt());
+            m.put("version", a.getVersion() != null ? a.getVersion() : 0);
             result.add(m);
         }
         return result;
     }
 
+    SseEmitter createSseEmitter() {
+        return new SseEmitter(60_000L);
+    }
+
     @PostMapping(value = "/{id}/ai-advice", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamAiAdvice(@PathVariable Long id) {
-        SseEmitter emitter = new SseEmitter(60_000L);
+        SseEmitter emitter = createSseEmitter();
         AtomicBoolean cancelled = new AtomicBoolean(false);
         emitter.onCompletion(() -> cancelled.set(true));
         emitter.onTimeout(() -> {
@@ -167,7 +200,7 @@ public class AlertController {
         int threshold = st != null ? st.getFlowThreshold() : 1200;
         String nearbySummary = buildNearbySummary(st);
 
-        CompletableFuture.runAsync(() -> {
+        executeSseTask(emitter, id, true, cancelled, () -> {
             try {
                 String fullAdvice = deepSeekClient.streamTrafficAdvice(
                         id, alert.getStationId(),
@@ -198,8 +231,9 @@ public class AlertController {
                     return;
                 }
                 if (fullAdvice != null && !fullAdvice.isBlank()) {
-                    alert.setAiAdvice(fullAdvice);
-                    alertMapper.updateById(alert);
+                    alertMapper.update(null, new LambdaUpdateWrapper<CongestionAlert>()
+                            .eq(CongestionAlert::getId, id)
+                            .set(CongestionAlert::getAiAdvice, fullAdvice));
                 }
                 try {
                     emitter.send(SseEmitter.event().name("done").data(Map.of("alertId", id, "saved", true)));
@@ -263,7 +297,7 @@ public class AlertController {
 
     @PostMapping(value = "/{id}/ai-chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamAiChat(@PathVariable Long id, @Valid @RequestBody AiChatReq req) {
-        SseEmitter emitter = new SseEmitter(60_000L);
+        SseEmitter emitter = createSseEmitter();
         AtomicBoolean cancelled = new AtomicBoolean(false);
         emitter.onCompletion(() -> cancelled.set(true));
         emitter.onTimeout(() -> {
@@ -289,7 +323,7 @@ public class AlertController {
         String district = st != null ? st.getDistrict() : "主城区";
         int threshold = st != null ? st.getFlowThreshold() : 1200;
 
-        CompletableFuture.runAsync(() -> {
+        executeSseTask(emitter, id, false, cancelled, () -> {
             try {
                 deepSeekClient.streamFollowUpChat(
                         id, alert.getStationId(), stationName, district, latestFlow, latestSpeed, threshold,
@@ -325,6 +359,43 @@ public class AlertController {
         return emitter;
     }
 
+    private void executeSseTask(SseEmitter emitter, Long alertId, boolean isAdvice,
+                                AtomicBoolean cancelled, Runnable task) {
+        try {
+            if (aiSseExecutor != null) {
+                aiSseExecutor.execute(task);
+            } else {
+                CompletableFuture.runAsync(task);
+            }
+        } catch (RejectedExecutionException ex) {
+            sendRejectedFallback(emitter, alertId, isAdvice, cancelled);
+        }
+    }
+
+    private void sendRejectedFallback(SseEmitter emitter, Long alertId, boolean isAdvice, AtomicBoolean cancelled) {
+        log.warn("aiSseExecutor 队列已满，触发 SSE 舱壁降级 (alertId={}, type={})",
+                alertId, isAdvice ? "ai-advice" : "ai-chat");
+        if (cancelled.get()) {
+            return;
+        }
+        try {
+            emitter.send(SseEmitter.event().name("meta").data(Map.of("mode", "fallback")));
+            String fallbackText = isAdvice
+                    ? "当前 AI 并发请求较多，已触发舱壁保护降级：建议优先人工核查路口实时饱和度，适当延长主拥堵方向绿灯配时 10~15 秒，并联动周边畅通路段实施远端诱导分流，待队列恢复后可点击“重新生成”获取完整 DeepSeek 预案。"
+                    : "当前 AI 追问并发已达舱壁上限，已自动降级保护主链路，请稍后重试或参考已有疏导预案执行现场调度。";
+            emitter.send(SseEmitter.event().name("chunk").data(Map.of("content", fallbackText)));
+            Map<String, Object> donePayload = isAdvice
+                    ? Map.of("alertId", alertId, "saved", false, "degraded", true)
+                    : Map.of("alertId", alertId, "degraded", true);
+            emitter.send(SseEmitter.event().name("done").data(donePayload));
+            emitter.complete();
+        } catch (IOException | IllegalStateException ex) {
+            cancelled.set(true);
+            log.debug("SSE 舱壁降级事件推送时客户端已断开 (alertId={}): {}", alertId, ex.getMessage());
+        }
+    }
+
+    @Idempotent
     @PostMapping("/dispatch")
     public ApiResponse<Map<String, Object>> dispatch(@Valid @RequestBody DispatchAlertReq req,
                                                      Authentication auth,
@@ -373,18 +444,17 @@ public class AlertController {
             created.setSeverity(severity);
             created.setMessage(msg);
             created.setStatus(0);
+            created.setVersion(0);
             alertMapper.insert(created);
 
             cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY);
             alertEventBus.publishAlertEvent("ALERT_CREATED", created.getId(), station.getId(), station.getStationName(), msg);
 
             JwtAuthFilter.LoginUser user = (JwtAuthFilter.LoginUser) auth.getPrincipal();
-            SysAuditLog audit = new SysAuditLog();
-            audit.setUserId(user.userId());
-            audit.setAction(forceCreate ? "FORCE_DISPATCH_ALERT" : "DISPATCH_ALERT");
-            audit.setTarget((forceCreate ? "确认重复并创建前瞻预警 #" : "主动派发前瞻预警 #") + created.getId() + " (" + station.getStationName() + ")");
-            audit.setClientIp(httpReq.getRemoteAddr());
-            auditLogMapper.insert(audit);
+            recordAudit(user.userId(),
+                    forceCreate ? "FORCE_DISPATCH_ALERT" : "DISPATCH_ALERT",
+                    (forceCreate ? "确认重复并创建前瞻预警 #" : "主动派发前瞻预警 #") + created.getId() + " (" + station.getStationName() + ")",
+                    httpReq != null ? httpReq.getRemoteAddr() : "unknown");
 
             Map<String, Object> okResp = new LinkedHashMap<>();
             okResp.put("created", true);
@@ -396,6 +466,7 @@ public class AlertController {
         }
     }
 
+    @Idempotent
     @PutMapping("/{id}/handle")
     public ApiResponse<CongestionAlert> handle(@PathVariable Long id,
                                                @Valid @RequestBody HandleAlertReq req,
@@ -404,25 +475,48 @@ public class AlertController {
         CongestionAlert alert = alertMapper.selectById(id);
         if (alert == null) return ApiResponse.fail(404, "预警工单不存在");
 
+        int expectedVersion = req.version() != null
+                ? req.version()
+                : (alert.getVersion() != null ? alert.getVersion() : 0);
+
         JwtAuthFilter.LoginUser user = (JwtAuthFilter.LoginUser) auth.getPrincipal();
+        LocalDateTime handledAt = LocalDateTime.now();
+        int affected = alertMapper.handleAlertOptimistic(
+                id, user.userId(), req.handleNote(), handledAt, expectedVersion);
+        if (affected == 0) {
+            throw new ConflictException("该预警工单已被他人处置或状态已变更，请刷新后重试");
+        }
+
         alert.setStatus(1);
         alert.setHandlerId(user.userId());
         alert.setHandleNote(req.handleNote());
-        alert.setHandledAt(LocalDateTime.now());
-        alertMapper.updateById(alert);
+        alert.setHandledAt(handledAt);
+        alert.setVersion(expectedVersion + 1);
+
         cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY);
         RoadStation st = stationMapper.selectById(alert.getStationId());
         alertEventBus.publishAlertEvent("ALERT_HANDLED", alert.getId(), alert.getStationId(),
                 st != null ? st.getStationName() : "", "工单已完结：" + req.handleNote());
 
-        SysAuditLog log = new SysAuditLog();
-        log.setUserId(user.userId());
-        log.setAction("HANDLE_ALERT");
-        log.setTarget("完结预警工单 #" + id);
-        log.setClientIp(httpReq.getRemoteAddr());
-        auditLogMapper.insert(log);
+        recordAudit(user.userId(), "HANDLE_ALERT", "完结预警工单 #" + id,
+                httpReq != null ? httpReq.getRemoteAddr() : "unknown");
 
         return ApiResponse.ok(alert);
+    }
+
+    private void recordAudit(Long userId, String action, String target, String clientIp) {
+        if (asyncAuditLogService != null) {
+            asyncAuditLogService.recordAsync(userId, action, target, clientIp);
+            return;
+        }
+        if (auditLogMapper != null) {
+            SysAuditLog audit = new SysAuditLog();
+            audit.setUserId(userId);
+            audit.setAction(action);
+            audit.setTarget(target);
+            audit.setClientIp(clientIp);
+            auditLogMapper.insert(audit);
+        }
     }
 
     public record DispatchAlertReq(
@@ -437,5 +531,9 @@ public class AlertController {
 
     public record AiChatReq(@NotBlank String question) {}
 
-    public record HandleAlertReq(@NotBlank String handleNote) {}
+    public record HandleAlertReq(@NotBlank String handleNote, Integer version) {
+        public HandleAlertReq(String handleNote) {
+            this(handleNote, null);
+        }
+    }
 }

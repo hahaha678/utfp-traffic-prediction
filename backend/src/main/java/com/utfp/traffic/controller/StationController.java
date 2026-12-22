@@ -8,13 +8,17 @@ import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.TrafficRecord;
 import com.utfp.traffic.infra.AlertEventBus;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.Idempotent;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
+import com.utfp.traffic.service.AsyncAuditLogService;
+import com.utfp.traffic.service.TrafficIngestService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -41,6 +45,7 @@ public class StationController {
     private static final BigDecimal MIN_LAT = BigDecimal.valueOf(-90);
     private static final BigDecimal MAX_LAT = BigDecimal.valueOf(90);
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
+    private static final int CSV_INSERT_BATCH_SIZE = 200;
     private static final DateTimeFormatter CSV_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final RoadStationMapper stationMapper;
@@ -49,6 +54,8 @@ public class StationController {
     private final SysAuditLogMapper auditLogMapper;
     private final CacheAndLockService cacheAndLockService;
     private final AlertEventBus alertEventBus;
+    private final AsyncAuditLogService asyncAuditLogService;
+    private final TrafficIngestService trafficIngestService;
 
     public StationController(RoadStationMapper stationMapper,
                              TrafficRecordMapper recordMapper,
@@ -56,12 +63,26 @@ public class StationController {
                              SysAuditLogMapper auditLogMapper,
                              CacheAndLockService cacheAndLockService,
                              AlertEventBus alertEventBus) {
+        this(stationMapper, recordMapper, alertMapper, auditLogMapper, cacheAndLockService, alertEventBus, null, null);
+    }
+
+    @Autowired
+    public StationController(RoadStationMapper stationMapper,
+                             TrafficRecordMapper recordMapper,
+                             CongestionAlertMapper alertMapper,
+                             SysAuditLogMapper auditLogMapper,
+                             CacheAndLockService cacheAndLockService,
+                             AlertEventBus alertEventBus,
+                             AsyncAuditLogService asyncAuditLogService,
+                             TrafficIngestService trafficIngestService) {
         this.stationMapper = stationMapper;
         this.recordMapper = recordMapper;
         this.alertMapper = alertMapper;
         this.auditLogMapper = auditLogMapper;
         this.cacheAndLockService = cacheAndLockService;
         this.alertEventBus = alertEventBus;
+        this.asyncAuditLogService = asyncAuditLogService;
+        this.trafficIngestService = trafficIngestService;
     }
 
     @GetMapping("/stations")
@@ -103,6 +124,7 @@ public class StationController {
 
     @PostMapping("/stations")
     @PreAuthorize("hasRole('ADMIN')")
+    @Idempotent(ttlSeconds = 10, message = "请勿重复创建卡口")
     public ApiResponse<RoadStation> create(@RequestBody RoadStation station,
                                            Authentication auth,
                                            HttpServletRequest httpReq) {
@@ -120,6 +142,7 @@ public class StationController {
         if (station.getStatus() == null) station.setStatus(1);
 
         stationMapper.insert(station);
+        invalidateIngestStationCache();
         evictDashboardCache();
         writeAuditLog(auth, httpReq, "CREATE_STATION",
                 String.format("新增卡口 #%d %s（%s）", station.getId(), station.getStationName(), station.getStationCode()));
@@ -147,6 +170,7 @@ public class StationController {
 
         validateStation(existing, id);
         stationMapper.updateById(existing);
+        invalidateIngestStationCache();
         evictDashboardCache();
 
         RoadStation updated = stationMapper.selectById(id);
@@ -164,6 +188,7 @@ public class StationController {
         if (existing == null) return ApiResponse.fail(404, "卡口不存在");
 
         stationMapper.deleteById(id);
+        invalidateIngestStationCache();
         evictDashboardCache();
         writeAuditLog(auth, httpReq, "DELETE_STATION",
                 String.format("删除卡口 #%d %s（%s）", id, existing.getStationName(), existing.getStationCode()));
@@ -210,9 +235,11 @@ public class StationController {
             codeMap.put(s.getStationCode(), s);
         }
 
-        int imported = 0, skipped = 0, alertsCreated = 0, alertsSkippedDuplicate = 0;
+        CsvImportCounters counters = new CsvImportCounters();
         Set<Long> alertedStationsInBatch = new HashSet<>();
+        Set<CsvRecordKey> seenKeysInFile = new HashSet<>();
         List<Map<String, Object>> failedRows = new ArrayList<>();
+        List<CsvCandidate> pendingBatch = new ArrayList<>(CSV_INSERT_BATCH_SIZE);
 
         try (BufferedReader br = new BufferedReader(new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
             String header = br.readLine();
@@ -288,11 +315,10 @@ public class StationController {
                             : BigDecimal.valueOf(25.0);
                     int level = evaluateCongestionLevel(flow, speed, threshold, speedThreshold);
 
-                    TrafficRecord exist = recordMapper.selectOne(new LambdaQueryWrapper<TrafficRecord>()
-                            .eq(TrafficRecord::getStationId, st.getId())
-                            .eq(TrafficRecord::getRecordTime, time));
-                    if (exist != null) {
-                        skipped++;
+                    CsvRecordKey key = new CsvRecordKey(st.getId(), time);
+                    // 同文件内重复的 (stationId, recordTime) 直接跳过，严格保留首条语义
+                    if (!seenKeysInFile.add(key)) {
+                        counters.skipped++;
                         continue;
                     }
 
@@ -303,53 +329,153 @@ public class StationController {
                     rec.setAvgSpeed(speed);
                     rec.setOccupancy(occ);
                     rec.setCongestionLevel(level);
-                    recordMapper.insert(rec);
-                    imported++;
 
-                    if (level == 2) {
-                        boolean hasPendingRealtime = alertedStationsInBatch.contains(st.getId())
-                                || alertMapper.selectCount(new LambdaQueryWrapper<CongestionAlert>()
-                                        .eq(CongestionAlert::getStationId, st.getId())
-                                        .eq(CongestionAlert::getAlertType, "REALTIME")
-                                        .eq(CongestionAlert::getStatus, 0)) > 0;
-                        if (hasPendingRealtime) {
-                            alertedStationsInBatch.add(st.getId());
-                            alertsSkippedDuplicate++;
-                        } else {
-                            CongestionAlert alert = new CongestionAlert();
-                            alert.setStationId(st.getId());
-                            alert.setAlertType("REALTIME");
-                            alert.setSeverity(2);
-                            alert.setMessage(String.format("CSV 导入触发实时拥堵预警：%s 流量 %d 辆/h（阈值 %d），车速 %.1f km/h（阈值 %.1f km/h）。",
-                                    st.getStationName(), flow, threshold, speed.doubleValue(), speedThreshold.doubleValue()));
-                            alert.setStatus(0);
-                            alertMapper.insert(alert);
-                            alertsCreated++;
-                            alertedStationsInBatch.add(st.getId());
-                            alertEventBus.publishAlertEvent("ALERT_CREATED", alert.getId(), st.getId(), st.getStationName(), alert.getMessage());
-                        }
+                    pendingBatch.add(new CsvCandidate(key, rec, st, flow, speed, threshold, speedThreshold, lineNo, raw));
+                    if (pendingBatch.size() >= CSV_INSERT_BATCH_SIZE) {
+                        flushCsvBatch(pendingBatch, counters, alertedStationsInBatch, failedRows);
+                        pendingBatch.clear();
                     }
                 } catch (Exception ex) {
                     failedRows.add(failedRow(lineNo, "解析或入库异常: " + ex.getMessage(), raw));
                 }
             }
+            if (!pendingBatch.isEmpty()) {
+                flushCsvBatch(pendingBatch, counters, alertedStationsInBatch, failedRows);
+                pendingBatch.clear();
+            }
         }
 
-        if (imported > 0 || alertsCreated > 0) {
+        if (counters.imported > 0 || counters.alertsCreated > 0) {
             evictDashboardCache();
         }
         String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "upload.csv";
         writeAuditLog(auth, httpReq, "IMPORT_CSV",
                 String.format("导入 %s：成功 %d 条，跳过 %d 条，失败 %d 条，触发预警 %d 条",
-                        fileName, imported, skipped, failedRows.size(), alertsCreated));
+                        fileName, counters.imported, counters.skipped, failedRows.size(), counters.alertsCreated));
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("imported", imported);
-        result.put("skipped", skipped);
-        result.put("alertsCreated", alertsCreated);
-        result.put("alertsSkippedDuplicate", alertsSkippedDuplicate);
+        result.put("imported", counters.imported);
+        result.put("skipped", counters.skipped);
+        result.put("alertsCreated", counters.alertsCreated);
+        result.put("alertsSkippedDuplicate", counters.alertsSkippedDuplicate);
         result.put("failedRows", failedRows);
         return ApiResponse.ok(result);
+    }
+
+    /**
+     * R4: 严格使用 INSERT IGNORE 分批入库（200 条/批，绝不使用 upsertBatch），
+     * 100% 保留跳过重复行与仅对新增拥堵记录生成预警的语义。
+     */
+    private void flushCsvBatch(List<CsvCandidate> candidates,
+                               CsvImportCounters counters,
+                               Set<Long> alertedStationsInBatch,
+                               List<Map<String, Object>> failedRows) {
+        if (candidates.isEmpty()) {
+            return;
+        }
+
+        List<CsvCandidate> congestedCandidates = new ArrayList<>();
+        List<TrafficRecord> records = new ArrayList<>(candidates.size());
+        for (CsvCandidate c : candidates) {
+            records.add(c.record());
+            if (c.record().getCongestionLevel() != null && c.record().getCongestionLevel() == 2) {
+                congestedCandidates.add(c);
+            }
+        }
+
+        Set<CsvRecordKey> preExistingCongested = congestedCandidates.isEmpty()
+                ? Collections.emptySet()
+                : findExistingKeys(congestedCandidates);
+
+        try {
+            int inserted = recordMapper.insertIgnoreBatch(records);
+            int safeInserted = Math.max(0, Math.min(inserted, candidates.size()));
+            counters.imported += safeInserted;
+            counters.skipped += (candidates.size() - safeInserted);
+
+            if (safeInserted > 0 && !congestedCandidates.isEmpty()) {
+                for (CsvCandidate c : congestedCandidates) {
+                    if (!preExistingCongested.contains(c.key())) {
+                        maybeCreateCsvCongestionAlert(c, counters, alertedStationsInBatch);
+                    }
+                }
+            }
+        } catch (Exception batchEx) {
+            // 批量异常时逐条降级，确保单条坏数据不影响同批其他有效记录
+            for (CsvCandidate c : candidates) {
+                try {
+                    int singleInserted = recordMapper.insertIgnoreBatch(Collections.singletonList(c.record()));
+                    if (singleInserted > 0) {
+                        counters.imported++;
+                        if (c.record().getCongestionLevel() != null && c.record().getCongestionLevel() == 2) {
+                            maybeCreateCsvCongestionAlert(c, counters, alertedStationsInBatch);
+                        }
+                    } else {
+                        counters.skipped++;
+                    }
+                } catch (Exception singleEx) {
+                    failedRows.add(failedRow(c.lineNo(), "解析或入库异常: " + singleEx.getMessage(), c.raw()));
+                }
+            }
+        }
+    }
+
+    private Set<CsvRecordKey> findExistingKeys(List<CsvCandidate> congestedCandidates) {
+        Map<Long, Set<LocalDateTime>> timesByStation = new LinkedHashMap<>();
+        for (CsvCandidate c : congestedCandidates) {
+            timesByStation.computeIfAbsent(c.key().stationId(), k -> new LinkedHashSet<>()).add(c.key().recordTime());
+        }
+        LambdaQueryWrapper<TrafficRecord> qw = new LambdaQueryWrapper<TrafficRecord>()
+                .select(TrafficRecord::getStationId, TrafficRecord::getRecordTime);
+        boolean first = true;
+        for (Map.Entry<Long, Set<LocalDateTime>> entry : timesByStation.entrySet()) {
+            if (!first) {
+                qw.or();
+            }
+            first = false;
+            Long stationId = entry.getKey();
+            Set<LocalDateTime> times = entry.getValue();
+            qw.and(w -> w.eq(TrafficRecord::getStationId, stationId).in(TrafficRecord::getRecordTime, times));
+        }
+
+        List<TrafficRecord> existing = recordMapper.selectList(qw);
+        if (existing == null || existing.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<CsvRecordKey> keys = new HashSet<>(existing.size() * 2);
+        for (TrafficRecord rec : existing) {
+            if (rec != null && rec.getStationId() != null && rec.getRecordTime() != null) {
+                keys.add(new CsvRecordKey(rec.getStationId(), rec.getRecordTime()));
+            }
+        }
+        return keys;
+    }
+
+    private void maybeCreateCsvCongestionAlert(CsvCandidate c,
+                                               CsvImportCounters counters,
+                                               Set<Long> alertedStationsInBatch) {
+        RoadStation st = c.station();
+        boolean hasPendingRealtime = alertedStationsInBatch.contains(st.getId())
+                || alertMapper.selectCount(new LambdaQueryWrapper<CongestionAlert>()
+                        .eq(CongestionAlert::getStationId, st.getId())
+                        .eq(CongestionAlert::getAlertType, "REALTIME")
+                        .eq(CongestionAlert::getStatus, 0)) > 0;
+        if (hasPendingRealtime) {
+            alertedStationsInBatch.add(st.getId());
+            counters.alertsSkippedDuplicate++;
+        } else {
+            CongestionAlert alert = new CongestionAlert();
+            alert.setStationId(st.getId());
+            alert.setAlertType("REALTIME");
+            alert.setSeverity(2);
+            alert.setMessage(String.format("CSV 导入触发实时拥堵预警：%s 流量 %d 辆/h（阈值 %d），车速 %.1f km/h（阈值 %.1f km/h）。",
+                    st.getStationName(), c.flow(), c.threshold(), c.speed().doubleValue(), c.speedThreshold().doubleValue()));
+            alert.setStatus(0);
+            alertMapper.insert(alert);
+            counters.alertsCreated++;
+            alertedStationsInBatch.add(st.getId());
+            alertEventBus.publishAlertEvent("ALERT_CREATED", alert.getId(), st.getId(), st.getStationName(), alert.getMessage());
+        }
     }
 
     public static int evaluateCongestionLevel(int flow, BigDecimal speed, int flowThreshold, BigDecimal speedThreshold) {
@@ -430,15 +556,45 @@ public class StationController {
         cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY, DashboardController.CACHE_KEY_MAP_STATIONS, DashboardController.CACHE_KEY_DISTRICT_RANKING);
     }
 
+    private void invalidateIngestStationCache() {
+        if (trafficIngestService != null) {
+            trafficIngestService.invalidateStationCache();
+        }
+    }
+
     private void writeAuditLog(Authentication auth, HttpServletRequest httpReq, String action, String target) {
         if (auth == null || !(auth.getPrincipal() instanceof JwtAuthFilter.LoginUser user)) {
+            return;
+        }
+        String clientIp = httpReq != null ? httpReq.getRemoteAddr() : "unknown";
+        if (asyncAuditLogService != null) {
+            asyncAuditLogService.recordAsync(user.userId(), action, target, clientIp);
             return;
         }
         SysAuditLog log = new SysAuditLog();
         log.setUserId(user.userId());
         log.setAction(action);
         log.setTarget(target);
-        log.setClientIp(httpReq != null ? httpReq.getRemoteAddr() : "unknown");
+        log.setClientIp(clientIp);
         auditLogMapper.insert(log);
+    }
+
+    private record CsvRecordKey(Long stationId, LocalDateTime recordTime) {}
+
+    private record CsvCandidate(CsvRecordKey key,
+                                TrafficRecord record,
+                                RoadStation station,
+                                int flow,
+                                BigDecimal speed,
+                                int threshold,
+                                BigDecimal speedThreshold,
+                                int lineNo,
+                                String raw) {}
+
+    private static final class CsvImportCounters {
+        int imported = 0;
+        int skipped = 0;
+        int alertsCreated = 0;
+        int alertsSkippedDuplicate = 0;
     }
 }

@@ -1,6 +1,6 @@
 # UTFP 城市交通流量监测与短时预测系统
 
-![version](https://img.shields.io/badge/version-1.2.0-blue)
+![version](https://img.shields.io/badge/version-1.3.0-blue)
 ![JDK](https://img.shields.io/badge/JDK-21%2B-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.5-6DB33F)
 ![Spring AI](https://img.shields.io/badge/Spring%20AI-1.0-6DB33F)
@@ -34,14 +34,15 @@ UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量
 
 | 模块 | 功能 | 角色 |
 |------|------|------|
-| 交通态势大屏 | 近 24 小时 KPI 汇总、济南主城区离线地图卡口态势、各区拥堵指数排名，数据缓存 30 秒，变化时通过 WebSocket 推送刷新 | 全部 |
-| 短时流量预测 | 支持 MLP_NN / LSTM / EWMA 三种模型，预测 1~24 步（每步 15 分钟），可同时运行两个模型对比，输出 MAE / RMSE / MAPE，可融合相邻卡口数据 | 全部 |
-| 拥堵预警与 AI 调度 | 预警工单查询、派单、处置闭环；DeepSeek 以 SSE 流式输出疏导方案，支持多轮追问，并能通过 `@Tool` 实时查询业务数据；未配置 Key 时自动改用本地规则引擎 | 全部 |
-| 卡口与数据管理 | 卡口增删改查、24 小时历史流量曲线、CSV 模板下载与批量导入 | 查询：全部；编辑：ADMIN |
-| 统计报表 | 导出历史流量、预警工单的 CSV 报表 | 全部 |
+| 交通态势大屏 | 近 24 小时 KPI 汇总（`O(1)` 索引聚合）、济南主城区离线地图卡口态势、各区拥堵指数排名；支持 30 秒动态 TTL 缓存 + SingleFlight 防击穿，数据变化时通过 WebSocket 推送原地刷新 | 全部 |
+| 短时流量预测 | 支持 MLP_NN / LSTM / EWMA 三种模型，预测 1~24 步（每步 15 分钟），可同时运行两个模型对比，输出 MAE / RMSE / MAPE，可融合相邻卡口数据（含 `@RateLimit` 防护） | 全部 |
+| 拥堵预警与 AI 调度 | 预警工单查询、派单（`@Idempotent` 防重）、乐观锁 CAS 处置防并发覆盖（冲突返 `409`）；DeepSeek 通过独立线程池 `aiSseExecutor` 以 SSE 流式输出疏导方案，支持多轮追问与 `@Tool` 实时查库 | 全部 |
+| 卡口与数据管理 | 卡口增删改查、24 小时历史流量曲线、CSV 模板下载与 `INSERT IGNORE` 批量导入 | 查询：全部；编辑：ADMIN |
+| 高并发流量上报网关 | 面向卡口/网关的批量上报接口（`POST /api/v1/ingest/traffic`，HTTP 202），`Semaphore(5000)` 整批原子背压 + 单写者 500ms/200 条去重排序批量 Upsert 削峰 | 上报：ADMIN；观测：全部 |
+| 统计报表 | 导出历史流量、预警工单的 CSV 报表（含防公式注入与 `@RateLimit` 限流） | 全部 |
 | 模拟实时采集 | 一键启停 / 单步推进的路况仿真，可只清理模拟产生的数据，用于演示完整链路 | 全部 |
-| 用户与权限 | JWT 登录、退出后令牌加入黑名单；账号增删改、启停、重置密码；禁止删除或停用最后一个管理员 | ADMIN |
-| 审计与运维 | 关键操作审计日志；Redis / Caffeine、Spring AI、熔断限流、WebSocket 运行状态面板 | 审计日志：ADMIN |
+| 用户与权限 | JWT 登录（IP 限流防爆破）、退出黑名单、5 分钟用户状态缓存 + 变更秒级驱逐；账号增删改、启停、重置密码 | ADMIN |
+| 审计与运维 | 异步线程池落库审计日志；Redis / Caffeine、缓存命中率、4 组受管线程池水位、Spring AI、熔断限流、WebSocket 运行状态面板 | 审计日志：ADMIN |
 
 ## 2. 系统架构
 
@@ -190,25 +191,25 @@ cd frontend; npm run dev
 utfp-project/
 ├── start_dev.ps1          # Windows 一键启动脚本（自动加载 .env）
 ├── .env.example           # 环境变量模板
-├── sql/                   # 建表脚本、种子数据、CSV 导入样例
-├── scripts/               # PeMS08 数据集 → 系统 CSV 转换脚本
-├── docs/                  # 补充文档（模拟引擎、需求与设计说明书）
+├── sql/                   # 建表脚本、增量迁移脚本（migrations/）、种子数据、CSV 导入样例
+├── scripts/               # PeMS08 转换脚本（convert_pems.py）、高并发压测脚本（benchmark_concurrency.py）
+├── docs/                  # 补充文档（模拟引擎、压测对比报告 benchmark_v1.6_report.md、需求与设计说明书）
 ├── predict-service/       # Python FastAPI 预测微服务
 │   ├── main.py            #   入口：/health、/predict/short-term、/predict/compare
 │   ├── models/            #   MLP 残差时序神经网络、EWMA 双指数平滑
 │   ├── utils/             #   MAE / RMSE / MAPE 指标
-│   └── tests/             #   单元测试
+│   └── tests/             #   单元测试（8 项）
 ├── backend/               # Spring Boot 业务后端
 │   └── src/main/java/com/utfp/traffic/
-│       ├── controller/    #   REST 控制器
-│       ├── service/       #   模拟实时采集引擎
+│       ├── controller/    #   11 个 REST 控制器（含高并发流量上报网关 IngestController）
+│       ├── service/       #   异步批量上报削峰、模拟实时采集引擎、异步审计日志服务
 │       ├── ai/            #   Spring AI @Tool 业务查询工具
 │       ├── client/        #   预测服务 / DeepSeek 客户端（熔断、限流、降级）
-│       ├── infra/         #   两级缓存、分布式锁、JWT 黑名单、事件总线
+│       ├── infra/         #   动态 TTL 两级缓存/SingleFlight/原子锁、鉴权缓存、@RateLimit/@Idempotent AOP、事件总线
 │       ├── security/      #   JWT 生成、校验与过滤器
-│       ├── config/        #   安全、WebSocket、Spring AI、OpenAPI 配置
-│       ├── entity/ mapper/#   MyBatis-Plus 实体与 Mapper
-│       └── common/        #   统一响应与全局异常处理
+│       ├── config/        #   安全、4 组受管线程池 ThreadPoolConfig、WebSocket、Spring AI、OpenAPI 配置
+│       ├── entity/ mapper/#   MyBatis-Plus 实体与 O(1) 聚合/批量/乐观锁 Mapper
+│       └── common/        #   统一响应、409/429 业务异常与全局异常处理
 └── frontend/              # Vue 3 前端
     └── src/
         ├── views/         #   登录 / 大屏 / 预测 / 预警 / 卡口 / 用户 / 审计
@@ -232,6 +233,7 @@ utfp-project/
 | 8. 统计报表导出 | `/api/v1/reports` | CSV 导出 |
 | 9. 用户与角色管理 | `/api/v1/users` | 仅 ADMIN |
 | 10. 模拟实时采集引擎 | `/api/v1/simulator` | 详见 [docs/simulator.md](docs/simulator.md) |
+| 11. 高并发流量上报网关 | `/api/v1/ingest` | 批量异步削峰上报（HTTP 202）与队列指标观测 |
 
 实时推送：WebSocket 端点 `/ws`（STOMP 协议，CONNECT 帧需携带 JWT），订阅主题 `/topic/alerts`。
 
@@ -239,10 +241,12 @@ utfp-project/
 
 - **短时预测**：后端调用 FastAPI 预测服务。`MLP_NN` 是轻量一阶残差时序神经网络，可融合相邻卡口的流量；`EWMA` 是双指数平滑基线模型。`/predict/compare` 用同一组数据同时运行两个模型并比较误差指标。
 - **AI 调度助手**：基于 Spring AI 1.0 `ChatClient`。模型通过 `TrafficAiTools`（`@Tool`）实时查询卡口、流量和预警数据，并保存多轮对话上下文；Resilience4j 负责熔断（`deepseekAi`）和限流（每分钟 12 次），失败时自动改用本地专家规则引擎。
-- **缓存与降级**：大屏查询使用 Redis + Caffeine 两级缓存（30 秒）；JWT 黑名单和分布式锁优先使用 Redis，不可用时在约 1 秒内降级为内存模式。
-- **实时推送**：`AlertEventBus` 通过 Redis Stream 和 WebSocket 广播预警与 `TRAFFIC_UPDATED` 事件，前端收到后防抖刷新。
+- **高并发读写治理与压测验证**：
+  - **读链路**：大屏采用 `uk_station_time` 索引 `O(1)` 聚合 SQL 消除 N+1；`CacheAndLockService` 提供按条动态 TTL、`inFlight` SingleFlight 防击穿、`evictEpoch` 防脏回写、±20% TTL 抖动防雪崩、CAS 单线程探活与 Redis Lua 原子解锁/`SCAN` 前缀清理；`UserAuthCacheService` 实现 99%+ JWT 鉴权零查库且变更秒级驱逐。实测 100 并发冷读大屏 QPS 从 `413.76` 提升至 `2033.02`（**4.91x**），P95 延迟降低 **81.2%**，数据库回源 100→1。
+  - **写链路与并发安全**：4 组有界线程池（`aiSseExecutor`、`ingestConsumerExecutor`、`asyncAuditExecutor`、`alertEventExecutor`）舱壁隔离；`TrafficIngestService` 以 `Semaphore(5000)` 整批原子背压 + 单写者去重排序攒批 `upsertBatch` 实现 `46,963 条/s` 异步受理与 `3,243 条/s` 端到端落库；预警工单通过 `version` 乐观锁 CAS（20 并发严格 1×200 + 19×409）、`@Idempotent` 幂等防重与 `@RateLimit`（Redis Lua / Caffeine 多窗口，429 + `Retry-After`）保障强一致与防刷。详见 [docs/benchmark_v1.6_report.md](docs/benchmark_v1.6_report.md)。
+- **实时推送**：`AlertEventBus` 通过 `alertEventExecutor`、Redis Stream 和 WebSocket 广播预警与 `TRAFFIC_UPDATED` 事件，前端收到后防抖刷新。
 - **模拟实时采集**：用于演示的路况仿真引擎，详见 [docs/simulator.md](docs/simulator.md)。
-- **安全**：JWT 无状态认证，每次请求都会实时检查账号状态和角色（被禁用或降级的账号立即失效）；关键操作写入 `sys_audit_log`。
+- **安全**：JWT 无状态认证 + 账号状态缓存秒级吊销；关键操作通过 `AsyncAuditLogService` 异步写入 `sys_audit_log`。
 
 ## 8. 数据导入与 PeMS 数据集转换
 
@@ -279,14 +283,17 @@ python scripts/convert_pems.py --input pems08.csv --output utfp_import.csv --sta
 ## 9. 运行测试
 
 ```powershell
-# 后端单元测试（JWT、WebSocket 鉴权、缓存降级、模拟引擎、报表转义等）
+# 后端单元测试（76 项：JWT/缓存/SingleFlight/乐观锁/限流/幂等/异步削峰/模拟引擎/报表转义等）
 cd backend; mvn test
 
-# 预测服务单元测试
+# 预测服务单元测试（8 项）
 cd predict-service; .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # 前端生产构建检查
 cd frontend; npm run build
+
+# 高并发压测验证（需后端已运行于 127.0.0.1:8080，压测后自动清理临时卡口 BENCH-TMP）
+python scripts/benchmark_concurrency.py --mode full
 ```
 
 ## 10. 常见问题
@@ -351,6 +358,7 @@ Stop-Process -Id <PID>
 
 ## 12. 相关文档与致谢
 
+- [高并发压测量化对比报告 (v1.6)](docs/benchmark_v1.6_report.md)
 - [模拟实时采集引擎说明](docs/simulator.md)
 - [需求分析与系统设计说明书](docs/design/需求分析与系统设计说明书.md)
 - [项目设计方案](docs/design/project_design_plan.md)

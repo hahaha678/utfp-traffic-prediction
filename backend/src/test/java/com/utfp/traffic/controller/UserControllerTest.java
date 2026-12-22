@@ -3,11 +3,14 @@ package com.utfp.traffic.controller;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
+import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.UserAuthCacheService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.PredictionTaskMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
+import com.utfp.traffic.service.AsyncAuditLogService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,6 +22,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -191,5 +195,72 @@ class UserControllerTest {
         assertEquals(200, resp.getCode());
         assertEquals("$2a$newHash", user.getPasswordHash());
         verify(userMapper, times(1)).updateById(user);
+    }
+
+    @Test
+    void createUpdateAndDeleteEvictUserAuthCacheAndRecordAsyncAudit() {
+        List<Long> evictedUserIds = new ArrayList<>();
+        UserAuthCacheService recordingAuthCache = new UserAuthCacheService(
+                new CacheAndLockService(null, false), userMapper) {
+            @Override
+            public void evict(Long userId) {
+                evictedUserIds.add(userId);
+                super.evict(userId);
+            }
+        };
+        List<String> recordedAudits = new ArrayList<>();
+        AsyncAuditLogService recordingAuditService = new AsyncAuditLogService(auditLogMapper) {
+            @Override
+            public void recordAsync(Long userId, String action, String target, String clientIp) {
+                recordedAudits.add(userId + "|" + action + "|" + clientIp);
+            }
+        };
+
+        UserController cachedController = new UserController(
+                userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper,
+                passwordEncoder, recordingAuthCache, recordingAuditService);
+
+        when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
+
+        // 1. create -> evicts newly created userId (clears any NULL sentinel)
+        when(userMapper.selectCount(any())).thenReturn(0L);
+        when(passwordEncoder.encode("secret123")).thenReturn("$2a$encoded");
+        doAnswer(inv -> {
+            SysUser inserted = inv.getArgument(0);
+            inserted.setId(88L);
+            return 1;
+        }).when(userMapper).insert(any(SysUser.class));
+
+        ApiResponse<UserController.UserVO> createResp = cachedController.create(
+                new UserController.CreateUserRequest("disp88", "secret123", "调度员88", "DISPATCHER", 1),
+                adminAuth, httpReq);
+        assertEquals(200, createResp.getCode());
+        assertEquals(List.of(88L), evictedUserIds);
+        assertEquals(List.of("1|CREATE_USER|127.0.0.1"), recordedAudits);
+
+        // 2. update -> evicts updated userId immediately
+        SysUser existing = new SysUser();
+        existing.setId(88L);
+        existing.setUsername("disp88");
+        existing.setRealName("调度员88");
+        existing.setRole("DISPATCHER");
+        existing.setStatus(1);
+        when(userMapper.selectById(88L)).thenReturn(existing);
+
+        ApiResponse<UserController.UserVO> updateResp = cachedController.update(
+                88L, new UserController.UpdateUserRequest("调度员88改", null, 0), adminAuth, httpReq);
+        assertEquals(200, updateResp.getCode());
+        assertEquals(List.of(88L, 88L), evictedUserIds);
+        assertEquals(List.of("1|CREATE_USER|127.0.0.1", "1|UPDATE_USER|127.0.0.1"), recordedAudits);
+
+        // 3. delete -> evicts deleted userId immediately
+        when(predictionTaskMapper.selectCount(any())).thenReturn(0L);
+        when(congestionAlertMapper.selectCount(any())).thenReturn(0L);
+
+        ApiResponse<Void> deleteResp = cachedController.delete(88L, adminAuth, httpReq);
+        assertEquals(200, deleteResp.getCode());
+        assertEquals(List.of(88L, 88L, 88L), evictedUserIds);
+        assertEquals(List.of("1|CREATE_USER|127.0.0.1", "1|UPDATE_USER|127.0.0.1", "1|DELETE_USER|127.0.0.1"), recordedAudits);
+        verify(auditLogMapper, never()).insert(any(SysAuditLog.class));
     }
 }

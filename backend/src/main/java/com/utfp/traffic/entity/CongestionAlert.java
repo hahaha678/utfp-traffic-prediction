@@ -20,6 +20,7 @@ public class CongestionAlert {
     private String handleNote;
     private LocalDateTime createdAt;
     private LocalDateTime handledAt;
+    private Integer version;
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -45,4 +46,6 @@ public class CongestionAlert {
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
     public LocalDateTime getHandledAt() { return handledAt; }
     public void setHandledAt(LocalDateTime handledAt) { this.handledAt = handledAt; }
+    public Integer getVersion() { return version; }
+    public void setVersion(Integer version) { this.version = version; }
 }

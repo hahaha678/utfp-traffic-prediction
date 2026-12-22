@@ -10,6 +10,7 @@ import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.TrafficRecord;
 import com.utfp.traffic.infra.AlertEventBus;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.RateLimit;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.PredictionTaskMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
@@ -54,6 +55,7 @@ public class PredictionController {
         this.alertEventBus = alertEventBus;
     }
 
+    @RateLimit(dimension = RateLimit.Dimension.USER, maxRequests = 20, windowSeconds = 60, key = "predictions:run")
     @PostMapping("/run")
     public ApiResponse<Map<String, Object>> run(@Valid @RequestBody RunPredictReq req, Authentication auth) throws Exception {
         RoadStation station = stationMapper.selectById(req.stationId());
@@ -140,6 +142,7 @@ public class PredictionController {
         return ApiResponse.ok(data);
     }
 
+    @RateLimit(dimension = RateLimit.Dimension.USER, maxRequests = 20, windowSeconds = 60, key = "predictions:compare")
     @PostMapping("/compare")
     public ApiResponse<Map<String, Object>> compare(@Valid @RequestBody ComparePredictReq req, Authentication auth) throws Exception {
         RoadStation station = stationMapper.selectById(req.stationId());

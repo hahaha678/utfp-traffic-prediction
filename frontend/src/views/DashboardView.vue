@@ -18,6 +18,19 @@
           >
             熔断器：{{ mwStatus.circuitBreakers?.pythonPredict || 'CLOSED' }}
           </el-tag>
+          <el-tooltip :content="cacheHitTooltip" placement="bottom">
+            <el-tag size="small" :type="cacheHitTagType" effect="plain">
+              缓存命中率：{{ cacheHitRateLabel }}
+            </el-tag>
+          </el-tooltip>
+          <el-tooltip placement="bottom">
+            <template #content>
+              <div v-for="line in threadPoolTooltipLines" :key="line">{{ line }}</div>
+            </template>
+            <el-tag size="small" :type="threadPoolTagType" effect="plain">
+              线程池水位：{{ threadPoolSummaryLabel }}
+            </el-tag>
+          </el-tooltip>
         </div>
         <el-button size="small" class="theme-toggle-btn" @click="toggleTheme">
           {{ isDark ? '☀ 切换浅色办公' : '🌙 切换深色大屏' }}
@@ -265,6 +278,109 @@ function formatVirtualHm(val) {
 
 const virtualTimeHm = computed(() => formatVirtualHm(simStatus.value.lastVirtualTime))
 
+const cacheHitRateValue = computed(() => {
+  const cm = mwStatus.value?.cacheMetrics
+  if (!cm || cm.hitRate === null || cm.hitRate === undefined || cm.hitRate === '') return null
+  if (typeof cm.hitRate === 'string') {
+    const cleaned = cm.hitRate.trim().replace(/%$/, '')
+    const parsed = Number(cleaned)
+    if (!Number.isFinite(parsed)) return null
+    return cm.hitRate.includes('%') ? parsed : (parsed <= 1 ? parsed * 100 : parsed)
+  }
+  const raw = Number(cm.hitRate)
+  if (!Number.isFinite(raw)) return null
+  if (raw === 0) return 0
+  if (raw > 1) return raw
+  const hits = Number(cm.hits)
+  const misses = Number(cm.misses)
+  if (Number.isFinite(hits) && Number.isFinite(misses) && hits + misses > 0) {
+    const expectedPct = (hits / (hits + misses)) * 100
+    return Math.abs(raw - expectedPct) < Math.abs(raw * 100 - expectedPct) ? raw : raw * 100
+  }
+  return raw * 100
+})
+
+const cacheHitRateLabel = computed(() => {
+  const val = cacheHitRateValue.value
+  return val === null ? '--' : `${val.toFixed(1)}%`
+})
+
+const cacheHitTagType = computed(() => {
+  const val = cacheHitRateValue.value
+  if (val === null) return 'info'
+  if (val >= 80) return 'success'
+  if (val >= 50) return 'warning'
+  return 'info'
+})
+
+const cacheHitTooltip = computed(() => {
+  const cm = mwStatus.value?.cacheMetrics
+  if (!cm || typeof cm !== 'object') return '暂无缓存命中率统计指标'
+  const parts = [`命中率 ${cacheHitRateLabel.value}`]
+  if (cm.hits != null) parts.push(`命中 ${cm.hits}`)
+  if (cm.misses != null) parts.push(`未命中 ${cm.misses}`)
+  if (cm.dbLoads != null) parts.push(`回源 ${cm.dbLoads}`)
+  if (cm.singleFlightCoalesced != null) parts.push(`SingleFlight合并 ${cm.singleFlightCoalesced}`)
+  return parts.join(' · ')
+})
+
+const normalizedThreadPools = computed(() => {
+  const raw = mwStatus.value?.threadPools
+  if (!raw) return []
+  const entries = Array.isArray(raw)
+    ? raw.map((item, idx) => [item?.name || item?.poolName || `pool-${idx + 1}`, item])
+    : typeof raw === 'object'
+      ? Object.entries(raw)
+      : []
+  return entries
+    .filter(([, v]) => v && typeof v === 'object')
+    .map(([name, info]) => {
+      const active = Number(info.activeCount ?? info.active ?? 0) || 0
+      const max = Number(info.maxPoolSize ?? info.max ?? info.poolSize ?? 0) || 0
+      const queue = Number(info.queueSize ?? info.queued ?? 0) || 0
+      const queueCap =
+        info.queueCapacity != null
+          ? Number(info.queueCapacity)
+          : info.queueRemainingCapacity != null
+            ? queue + (Number(info.queueRemainingCapacity) || 0)
+            : null
+      return { name, active, max, queue, queueCap }
+    })
+})
+
+const threadPoolSummaryLabel = computed(() => {
+  const pools = normalizedThreadPools.value
+  if (!pools.length) return '--'
+  const totalActive = pools.reduce((acc, p) => acc + p.active, 0)
+  const totalMax = pools.reduce((acc, p) => acc + p.max, 0)
+  const totalQueue = pools.reduce((acc, p) => acc + p.queue, 0)
+  return totalMax > 0
+    ? `活跃 ${totalActive}/${totalMax} · 队列 ${totalQueue}`
+    : `活跃 ${totalActive} · 队列 ${totalQueue}`
+})
+
+const threadPoolTagType = computed(() => {
+  const pools = normalizedThreadPools.value
+  if (!pools.length) return 'info'
+  const totalActive = pools.reduce((acc, p) => acc + p.active, 0)
+  const totalMax = pools.reduce((acc, p) => acc + p.max, 0)
+  const totalQueue = pools.reduce((acc, p) => acc + p.queue, 0)
+  const ratio = totalMax > 0 ? totalActive / totalMax : 0
+  if (ratio >= 0.8 || totalQueue >= 16) return 'danger'
+  if (ratio >= 0.5 || totalQueue > 0) return 'warning'
+  return 'success'
+})
+
+const threadPoolTooltipLines = computed(() => {
+  const pools = normalizedThreadPools.value
+  if (!pools.length) return ['暂无受管线程池水位指标']
+  return pools.map((p) => {
+    const threadPart = p.max > 0 ? `活跃 ${p.active}/${p.max}` : `活跃 ${p.active}`
+    const queuePart = p.queueCap != null && p.queueCap > 0 ? `队列 ${p.queue}/${p.queueCap}` : `队列 ${p.queue}`
+    return `${p.name}：${threadPart}，${queuePart}`
+  })
+})
+
 const canResetSim = computed(
   () =>
     (Number(simStatus.value.trackedSimulatedRecords) || 0) > 0 ||
@@ -469,10 +585,11 @@ async function refreshDashboardSilently() {
   }
   isRefreshing = true
   try {
-    const [s, ms, dr, sim] = await Promise.all([
+    const [s, ms, dr, mw, sim] = await Promise.all([
       http.get('/dashboard/summary').catch(() => null),
       http.get('/dashboard/map-stations').catch(() => null),
       http.get('/dashboard/district-ranking').catch(() => null),
+      http.get('/system/middleware-status', { suppressErrorToast: true }).catch(() => null),
       http.get('/simulator/status').catch(() => null)
     ])
     if (isUnmounted) return
@@ -480,6 +597,7 @@ async function refreshDashboardSilently() {
     if (s && typeof s === 'object') summary.value = s
     if (Array.isArray(ms)) stations.value = ms
     if (Array.isArray(dr)) districtRanking.value = dr
+    if (mw && typeof mw === 'object') mwStatus.value = mw
     if (sim) applySimStatus(sim, false)
 
     renderMap(false)

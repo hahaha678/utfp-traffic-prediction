@@ -17,9 +17,15 @@ http.interceptors.request.use((config) => {
 http.interceptors.response.use(
   (res) => {
     const body = res.data
-    if (body && typeof body.code === 'number' && body.code !== 200) {
-      ElMessage.error(body.message || '请求失败')
-      return Promise.reject(new Error(body.message || 'Error'))
+    if (body && typeof body.code === 'number' && (body.code < 200 || body.code >= 300)) {
+      if (!res.config?.suppressErrorToast) {
+        ElMessage.error(body.message || '请求失败')
+      }
+      const err = new Error(body.message || 'Error')
+      err.code = body.code
+      err.status = body.code
+      err.response = res
+      return Promise.reject(err)
     }
     return body?.data ?? body
   },
@@ -28,7 +34,7 @@ http.interceptors.response.use(
       localStorage.removeItem('utfp_token')
       localStorage.removeItem('utfp_user')
       window.location.href = '/login'
-    } else {
+    } else if (!err.config?.suppressErrorToast) {
       ElMessage.error(err.response?.data?.message || err.message || '网络异常')
     }
     return Promise.reject(err)

@@ -6,15 +6,18 @@ import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.entity.TrafficRecord;
+import com.utfp.traffic.infra.RateLimit;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.RoadStationMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
+import com.utfp.traffic.service.AsyncAuditLogService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -45,21 +48,34 @@ public class ReportController {
     private final CongestionAlertMapper alertMapper;
     private final SysUserMapper userMapper;
     private final SysAuditLogMapper auditLogMapper;
+    private final AsyncAuditLogService asyncAuditLogService;
 
     public ReportController(RoadStationMapper stationMapper,
                             TrafficRecordMapper recordMapper,
                             CongestionAlertMapper alertMapper,
                             SysUserMapper userMapper,
                             SysAuditLogMapper auditLogMapper) {
+        this(stationMapper, recordMapper, alertMapper, userMapper, auditLogMapper, null);
+    }
+
+    @Autowired
+    public ReportController(RoadStationMapper stationMapper,
+                            TrafficRecordMapper recordMapper,
+                            CongestionAlertMapper alertMapper,
+                            SysUserMapper userMapper,
+                            SysAuditLogMapper auditLogMapper,
+                            AsyncAuditLogService asyncAuditLogService) {
         this.stationMapper = stationMapper;
         this.recordMapper = recordMapper;
         this.alertMapper = alertMapper;
         this.userMapper = userMapper;
         this.auditLogMapper = auditLogMapper;
+        this.asyncAuditLogService = asyncAuditLogService;
     }
 
     @Operation(summary = "导出历史流量统计报表 (CSV)",
             description = "按卡口或行政区筛选历史交通流量监测数据，导出 UTF-8（带 BOM）编码的 CSV 文件")
+    @RateLimit(dimension = RateLimit.Dimension.USER, maxRequests = 15, windowSeconds = 60, key = "reports:traffic-export")
     @GetMapping("/traffic-export")
     public ResponseEntity<byte[]> exportTrafficReport(
             @RequestParam(required = false) Long stationId,
@@ -134,6 +150,7 @@ public class ReportController {
 
     @Operation(summary = "导出拥堵预警统计报表 (CSV)",
             description = "按工单状态或卡口筛选拥堵预警工单，关联卡口与处置人信息并导出 UTF-8（带 BOM）编码的 CSV 文件")
+    @RateLimit(dimension = RateLimit.Dimension.USER, maxRequests = 15, windowSeconds = 60, key = "reports:alerts-export")
     @GetMapping("/alerts-export")
     public ResponseEntity<byte[]> exportAlertsReport(
             @RequestParam(required = false) Integer status,
@@ -260,11 +277,18 @@ public class ReportController {
         if (auth == null || !(auth.getPrincipal() instanceof JwtAuthFilter.LoginUser user)) {
             return;
         }
-        SysAuditLog log = new SysAuditLog();
-        log.setUserId(user.userId());
-        log.setAction(action);
-        log.setTarget(target);
-        log.setClientIp(httpReq != null ? httpReq.getRemoteAddr() : "unknown");
-        auditLogMapper.insert(log);
+        String clientIp = httpReq != null ? httpReq.getRemoteAddr() : "unknown";
+        if (asyncAuditLogService != null) {
+            asyncAuditLogService.recordAsync(user.userId(), action, target, clientIp);
+            return;
+        }
+        if (auditLogMapper != null) {
+            SysAuditLog log = new SysAuditLog();
+            log.setUserId(user.userId());
+            log.setAction(action);
+            log.setTarget(target);
+            log.setClientIp(clientIp);
+            auditLogMapper.insert(log);
+        }
     }
 }

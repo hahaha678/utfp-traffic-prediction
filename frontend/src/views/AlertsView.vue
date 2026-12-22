@@ -177,6 +177,7 @@ const page = ref(1)
 const pageSize = ref(10)
 const total = ref(0)
 const selected = ref(null)
+const idempotencyKey = ref('')
 const aiText = ref('')
 const aiMode = ref('')
 const handleNote = ref('')
@@ -189,6 +190,25 @@ const chatTurns = ref([])
 
 let abortController = null
 let chatAbortController = null
+
+function generateIdempotencyKey() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID()
+    }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16)
+      crypto.getRandomValues(bytes)
+      bytes[6] = (bytes[6] & 0x0f) | 0x40
+      bytes[8] = (bytes[8] & 0x3f) | 0x80
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+    }
+  } catch {
+    // fallback below
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
 
 function formatTime(val) {
   if (!val) return '-'
@@ -305,19 +325,35 @@ async function loadAlerts() {
     if (!selected.value || selected.value.id !== target.id) {
       selectAlert(target)
     } else {
+      const prevVersion = selected.value.version
+      const prevStatus = selected.value.status
       selected.value = target
+      if (target.status === 1) {
+        handleNote.value = target.handleNote || ''
+      }
+      if (target.aiAdvice && !aiText.value) {
+        aiText.value = target.aiAdvice
+      }
+      if (target.version !== prevVersion || target.status !== prevStatus) {
+        idempotencyKey.value = generateIdempotencyKey()
+      }
     }
   } else {
     abortCurrentStream()
     abortChatStream()
     selected.value = null
+    idempotencyKey.value = ''
   }
 }
 
 function selectAlert(a) {
-  if (selected.value?.id !== a.id) {
+  const switched = selected.value?.id !== a.id
+  if (switched) {
     abortCurrentStream()
     abortChatStream()
+  }
+  if (switched || !idempotencyKey.value) {
+    idempotencyKey.value = generateIdempotencyKey()
   }
   selected.value = a
   aiText.value = a.aiAdvice || ''
@@ -480,11 +516,30 @@ async function submitHandle() {
     ElMessage.warning('请填写处置记录')
     return
   }
+  if (!idempotencyKey.value) {
+    idempotencyKey.value = generateIdempotencyKey()
+  }
   submitting.value = true
   try {
-    await http.put(`/alerts/${selected.value.id}/handle`, { handleNote: handleNote.value })
+    const payload = {
+      handleNote: handleNote.value,
+      version: selected.value.version ?? 0
+    }
+    await http.put(`/alerts/${selected.value.id}/handle`, payload, {
+      headers: {
+        'X-Idempotency-Key': idempotencyKey.value
+      }
+    })
     ElMessage.success('工单已处置完结')
+    idempotencyKey.value = generateIdempotencyKey()
     await loadAlerts()
+  } catch (err) {
+    const status = err?.response?.status ?? err?.status ?? err?.code
+    if (status === 409) {
+      // http.js 拦截器已统一弹出 409 冲突提示，此处仅重置幂等键并刷新工单列表，避免重复弹窗
+      idempotencyKey.value = generateIdempotencyKey()
+      await loadAlerts().catch(() => {})
+    }
   } finally {
     submitting.value = false
   }

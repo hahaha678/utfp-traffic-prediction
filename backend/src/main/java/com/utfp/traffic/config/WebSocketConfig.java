@@ -2,11 +2,13 @@ package com.utfp.traffic.config;
 
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.UserAuthCacheService;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.security.JwtUtil;
 import io.jsonwebtoken.Claims;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
@@ -31,13 +33,23 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final JwtUtil jwtUtil;
     private final CacheAndLockService cacheAndLockService;
     private final SysUserMapper userMapper;
+    private final UserAuthCacheService userAuthCacheService;
 
     public WebSocketConfig(JwtUtil jwtUtil,
                            CacheAndLockService cacheAndLockService,
                            ObjectProvider<SysUserMapper> userMapperProvider) {
+        this(jwtUtil, cacheAndLockService, userMapperProvider, null);
+    }
+
+    @Autowired
+    public WebSocketConfig(JwtUtil jwtUtil,
+                           CacheAndLockService cacheAndLockService,
+                           ObjectProvider<SysUserMapper> userMapperProvider,
+                           ObjectProvider<UserAuthCacheService> userAuthCacheProvider) {
         this.jwtUtil = jwtUtil;
         this.cacheAndLockService = cacheAndLockService;
         this.userMapper = userMapperProvider != null ? userMapperProvider.getIfAvailable() : null;
+        this.userAuthCacheService = userAuthCacheProvider != null ? userAuthCacheProvider.getIfAvailable() : null;
     }
 
     @Override
@@ -54,24 +66,40 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureClientInboundChannel(ChannelRegistration registration) {
-        registration.interceptors(new StompJwtChannelInterceptor(jwtUtil, cacheAndLockService, userMapper));
+        registration.interceptors(new StompJwtChannelInterceptor(
+                jwtUtil, cacheAndLockService, userMapper, userAuthCacheService));
     }
 
     public static class StompJwtChannelInterceptor implements ChannelInterceptor {
         private final JwtUtil jwtUtil;
         private final CacheAndLockService cacheAndLockService;
         private final SysUserMapper userMapper;
+        private final UserAuthCacheService userAuthCacheService;
 
         public StompJwtChannelInterceptor(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService) {
-            this(jwtUtil, cacheAndLockService, null);
+            this(jwtUtil, cacheAndLockService, null, null);
         }
 
         public StompJwtChannelInterceptor(JwtUtil jwtUtil,
                                           CacheAndLockService cacheAndLockService,
                                           SysUserMapper userMapper) {
+            this(jwtUtil, cacheAndLockService, userMapper, null);
+        }
+
+        public StompJwtChannelInterceptor(JwtUtil jwtUtil,
+                                          CacheAndLockService cacheAndLockService,
+                                          UserAuthCacheService userAuthCacheService) {
+            this(jwtUtil, cacheAndLockService, null, userAuthCacheService);
+        }
+
+        public StompJwtChannelInterceptor(JwtUtil jwtUtil,
+                                          CacheAndLockService cacheAndLockService,
+                                          SysUserMapper userMapper,
+                                          UserAuthCacheService userAuthCacheService) {
             this.jwtUtil = jwtUtil;
             this.cacheAndLockService = cacheAndLockService;
             this.userMapper = userMapper;
+            this.userAuthCacheService = userAuthCacheService;
         }
 
         @Override
@@ -103,7 +131,18 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 String role = String.valueOf(claims.get("role"));
                 Long userId = ((Number) claims.get("userId")).longValue();
 
-                if (userMapper != null) {
+                if (userAuthCacheService != null) {
+                    UserAuthCacheService.UserAuthSnapshot snapshot = userAuthCacheService.getUserAuth(userId);
+                    if (snapshot == null || !snapshot.isActive()) {
+                        throw new MessagingException("WebSocket 鉴权失败：账号不存在或已被停用");
+                    }
+                    if (snapshot.username() != null && !snapshot.username().isBlank()) {
+                        username = snapshot.username();
+                    }
+                    if (snapshot.role() != null && !snapshot.role().isBlank()) {
+                        role = snapshot.role();
+                    }
+                } else if (userMapper != null) {
                     SysUser dbUser = userMapper.selectById(userId);
                     if (dbUser == null || !Integer.valueOf(1).equals(dbUser.getStatus())) {
                         throw new MessagingException("WebSocket 鉴权失败：账号不存在或已被停用");

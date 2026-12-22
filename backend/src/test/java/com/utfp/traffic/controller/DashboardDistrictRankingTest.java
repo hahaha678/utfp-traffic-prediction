@@ -18,6 +18,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
@@ -53,7 +54,7 @@ class DashboardDistrictRankingTest {
     }
 
     @Test
-    void districtRankingComputesMetricsAndSortsByLoadRatioDesc() {
+    void districtRankingComputesMetricsAndSortsByLoadRatioDescWithoutNPlusOne() {
         RoadStation s1 = station(1L, "历下区", 1000);
         RoadStation s2 = station(2L, "历下区", 1000);
         RoadStation s3 = station(3L, "市中区", 1000);
@@ -62,7 +63,7 @@ class DashboardDistrictRankingTest {
         TrafficRecord r1 = record(1L, 1200, "20.0", 2);
         TrafficRecord r2 = record(2L, 800, "30.0", 1);
         TrafficRecord r3 = record(3L, 1100, "22.5", 2);
-        when(recordMapper.selectOne(any())).thenReturn(r1, r2, r3);
+        when(recordMapper.selectLatestForEnabledStations()).thenReturn(List.of(r1, r2, r3));
 
         ApiResponse<List<Map<String, Object>>> resp = controller.districtRanking();
         assertEquals(200, resp.getCode());
@@ -92,6 +93,8 @@ class DashboardDistrictRankingTest {
         assertEquals(92.5, second.get("congestionIndex"));
 
         assertNotNull(cacheAndLockService.getCache(DashboardController.CACHE_KEY_DISTRICT_RANKING));
+        verify(recordMapper, times(1)).selectLatestForEnabledStations();
+        verify(recordMapper, never()).selectOne(any());
     }
 
     @Test
@@ -104,6 +107,63 @@ class DashboardDistrictRankingTest {
         assertEquals(1, resp.getData().size());
         assertEquals("历城区", resp.getData().get(0).get("district"));
         verifyNoInteractions(stationMapper, recordMapper);
+    }
+
+    @Test
+    void summaryUsesBatchQueriesAndPerStationRounding() {
+        RoadStation s1 = station(1L, "历下区", 1200);
+        RoadStation s2 = station(2L, "市中区", 1200);
+        when(stationMapper.selectList(any())).thenReturn(List.of(s1, s2));
+
+        TrafficRecord r1 = record(1L, 1300, "21.0", 2);
+        r1.setRecordTime(LocalDateTime.of(2026, 12, 21, 12, 0, 0));
+        TrafficRecord r2 = record(2L, 900, "31.0", 1);
+        r2.setRecordTime(LocalDateTime.of(2026, 12, 21, 12, 0, 0));
+        when(recordMapper.selectLatestForEnabledStations()).thenReturn(List.of(r1, r2));
+
+        // 10 / 4.0 = 2.5 -> Math.round = 3; 10 / 4.0 = 2.5 -> Math.round = 3 => per-station sum = 6 (vs global round(20/4)=5)
+        when(recordMapper.select24hFlowSumForEnabledStations()).thenReturn(List.of(
+                Map.of("stationId", 1L, "sumFlow", BigDecimal.valueOf(10)),
+                Map.of("stationId", 2L, "sumFlow", BigDecimal.valueOf(10))
+        ));
+        when(alertMapper.selectCount(any())).thenReturn(3L);
+
+        ApiResponse<Map<String, Object>> resp = controller.summary();
+        assertEquals(200, resp.getCode());
+        Map<String, Object> data = resp.getData();
+        assertEquals(6, ((Number) data.get("totalFlow")).intValue());
+        assertEquals(26.0, ((Number) data.get("avgSpeed")).doubleValue());
+        assertEquals(2, ((Number) data.get("totalStations")).intValue());
+        assertEquals(1, ((Number) data.get("congestedStations")).intValue());
+        assertEquals(1, ((Number) data.get("slowStations")).intValue());
+        assertEquals(3, ((Number) data.get("pendingAlerts")).intValue());
+
+        verify(recordMapper, times(1)).selectLatestForEnabledStations();
+        verify(recordMapper, times(1)).select24hFlowSumForEnabledStations();
+        verify(recordMapper, never()).selectOne(any());
+        verify(recordMapper, never()).sumFlowSince(any(), any());
+    }
+
+    @Test
+    void mapStationsUsesSingleBatchQueryWithoutNPlusOne() {
+        RoadStation s1 = station(1L, "历下区", 1200);
+        s1.setStationCode("JN-001");
+        s1.setStationName("经十路历山路口");
+        when(stationMapper.selectList(any())).thenReturn(List.of(s1));
+
+        TrafficRecord r1 = record(1L, 1280, "19.5", 2);
+        r1.setRecordTime(LocalDateTime.of(2026, 12, 21, 18, 0, 0));
+        when(recordMapper.selectLatestForEnabledStations()).thenReturn(List.of(r1));
+
+        ApiResponse<List<Map<String, Object>>> resp = controller.mapStations();
+        assertEquals(200, resp.getCode());
+        assertEquals(1, resp.getData().size());
+        assertEquals("JN-001", resp.getData().get(0).get("stationCode"));
+        assertEquals(1280, resp.getData().get(0).get("flowCount"));
+        assertEquals(2, resp.getData().get(0).get("congestionLevel"));
+
+        verify(recordMapper, times(1)).selectLatestForEnabledStations();
+        verify(recordMapper, never()).selectOne(any());
     }
 
     private RoadStation station(Long id, String district, int flowThreshold) {

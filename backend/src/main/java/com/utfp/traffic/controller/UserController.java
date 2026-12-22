@@ -6,14 +6,18 @@ import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.PredictionTask;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
+import com.utfp.traffic.infra.Idempotent;
+import com.utfp.traffic.infra.UserAuthCacheService;
 import com.utfp.traffic.mapper.CongestionAlertMapper;
 import com.utfp.traffic.mapper.PredictionTaskMapper;
 import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
+import com.utfp.traffic.service.AsyncAuditLogService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -39,17 +43,33 @@ public class UserController {
     private final PredictionTaskMapper predictionTaskMapper;
     private final CongestionAlertMapper congestionAlertMapper;
     private final PasswordEncoder passwordEncoder;
+    private final UserAuthCacheService userAuthCacheService;
+    private final AsyncAuditLogService asyncAuditLogService;
 
     public UserController(SysUserMapper userMapper,
                           SysAuditLogMapper auditLogMapper,
                           PredictionTaskMapper predictionTaskMapper,
                           CongestionAlertMapper congestionAlertMapper,
                           PasswordEncoder passwordEncoder) {
+        this(userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper,
+                passwordEncoder, null, null);
+    }
+
+    @Autowired
+    public UserController(SysUserMapper userMapper,
+                          SysAuditLogMapper auditLogMapper,
+                          PredictionTaskMapper predictionTaskMapper,
+                          CongestionAlertMapper congestionAlertMapper,
+                          PasswordEncoder passwordEncoder,
+                          UserAuthCacheService userAuthCacheService,
+                          AsyncAuditLogService asyncAuditLogService) {
         this.userMapper = userMapper;
         this.auditLogMapper = auditLogMapper;
         this.predictionTaskMapper = predictionTaskMapper;
         this.congestionAlertMapper = congestionAlertMapper;
         this.passwordEncoder = passwordEncoder;
+        this.userAuthCacheService = userAuthCacheService;
+        this.asyncAuditLogService = asyncAuditLogService;
     }
 
     public record UserVO(Long id, String username, String realName, String role, Integer status, LocalDateTime createdAt) {}
@@ -89,6 +109,7 @@ public class UserController {
     }
 
     @Operation(summary = "新增系统用户", description = "校验用户名唯一性与密码长度，使用 BCrypt 加密入库并写入审计日志")
+    @Idempotent
     @PostMapping
     public ApiResponse<UserVO> create(@RequestBody CreateUserRequest req,
                                       Authentication auth,
@@ -136,6 +157,9 @@ public class UserController {
         SysUser saved = user.getId() != null ? userMapper.selectById(user.getId()) : null;
         if (saved == null) {
             saved = user;
+        }
+        if (userAuthCacheService != null && saved.getId() != null) {
+            userAuthCacheService.evict(saved.getId());
         }
 
         writeAuditLog(auth, httpReq, "CREATE_USER",
@@ -206,6 +230,9 @@ public class UserController {
         existing.setRole(targetRole);
         existing.setStatus(targetStatus);
         userMapper.updateById(existing);
+        if (userAuthCacheService != null) {
+            userAuthCacheService.evict(id);
+        }
 
         SysUser updated = userMapper.selectById(id);
         if (updated == null) {
@@ -277,6 +304,9 @@ public class UserController {
         }
 
         userMapper.deleteById(id);
+        if (userAuthCacheService != null) {
+            userAuthCacheService.evict(id);
+        }
         writeAuditLog(auth, httpReq, "DELETE_USER",
                 String.format("删除用户 #%d %s（角色=%s）", id, existing.getUsername(), existing.getRole()));
         return ApiResponse.ok(null);
@@ -343,12 +373,19 @@ public class UserController {
         if (user == null) {
             return;
         }
-        SysAuditLog log = new SysAuditLog();
-        log.setUserId(user.userId());
-        log.setAction(action);
         String safeTarget = target != null && target.length() > 100 ? target.substring(0, 100) : target;
-        log.setTarget(safeTarget);
-        log.setClientIp(httpReq != null ? httpReq.getRemoteAddr() : "unknown");
-        auditLogMapper.insert(log);
+        String clientIp = httpReq != null ? httpReq.getRemoteAddr() : "unknown";
+        if (asyncAuditLogService != null) {
+            asyncAuditLogService.recordAsync(user.userId(), action, safeTarget, clientIp);
+            return;
+        }
+        if (auditLogMapper != null) {
+            SysAuditLog log = new SysAuditLog();
+            log.setUserId(user.userId());
+            log.setAction(action);
+            log.setTarget(safeTarget);
+            log.setClientIp(clientIp);
+            auditLogMapper.insert(log);
+        }
     }
 }

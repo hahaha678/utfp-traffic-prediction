@@ -2,6 +2,7 @@ package com.utfp.traffic.security;
 
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.CacheAndLockService;
+import com.utfp.traffic.infra.UserAuthCacheService;
 import com.utfp.traffic.mapper.SysUserMapper;
 import io.jsonwebtoken.Claims;
 import jakarta.servlet.FilterChain;
@@ -24,22 +25,48 @@ public class JwtAuthFilter extends OncePerRequestFilter {
     private final JwtUtil jwtUtil;
     private final CacheAndLockService cacheAndLockService;
     private final SysUserMapper userMapper;
+    private final UserAuthCacheService userAuthCacheService;
 
     public JwtAuthFilter(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService) {
-        this(jwtUtil, cacheAndLockService, (SysUserMapper) null);
+        this(jwtUtil, cacheAndLockService, (SysUserMapper) null, null);
+    }
+
+    public JwtAuthFilter(JwtUtil jwtUtil,
+                         CacheAndLockService cacheAndLockService,
+                         ObjectProvider<SysUserMapper> userMapperProvider) {
+        this(jwtUtil, cacheAndLockService,
+                userMapperProvider != null ? userMapperProvider.getIfAvailable() : null,
+                null);
+    }
+
+    public JwtAuthFilter(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService, SysUserMapper userMapper) {
+        this(jwtUtil, cacheAndLockService, userMapper, null);
+    }
+
+    public JwtAuthFilter(JwtUtil jwtUtil,
+                         CacheAndLockService cacheAndLockService,
+                         UserAuthCacheService userAuthCacheService) {
+        this(jwtUtil, cacheAndLockService, null, userAuthCacheService);
     }
 
     @Autowired
     public JwtAuthFilter(JwtUtil jwtUtil,
                          CacheAndLockService cacheAndLockService,
-                         ObjectProvider<SysUserMapper> userMapperProvider) {
-        this(jwtUtil, cacheAndLockService, userMapperProvider != null ? userMapperProvider.getIfAvailable() : null);
+                         ObjectProvider<SysUserMapper> userMapperProvider,
+                         ObjectProvider<UserAuthCacheService> userAuthCacheProvider) {
+        this(jwtUtil, cacheAndLockService,
+                userMapperProvider != null ? userMapperProvider.getIfAvailable() : null,
+                userAuthCacheProvider != null ? userAuthCacheProvider.getIfAvailable() : null);
     }
 
-    public JwtAuthFilter(JwtUtil jwtUtil, CacheAndLockService cacheAndLockService, SysUserMapper userMapper) {
+    public JwtAuthFilter(JwtUtil jwtUtil,
+                         CacheAndLockService cacheAndLockService,
+                         SysUserMapper userMapper,
+                         UserAuthCacheService userAuthCacheService) {
         this.jwtUtil = jwtUtil;
         this.cacheAndLockService = cacheAndLockService;
         this.userMapper = userMapper;
+        this.userAuthCacheService = userAuthCacheService;
     }
 
     @Override
@@ -57,7 +84,20 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                     String role = String.valueOf(claims.get("role"));
                     Long userId = ((Number) claims.get("userId")).longValue();
 
-                    if (userMapper != null) {
+                    if (userAuthCacheService != null) {
+                        UserAuthCacheService.UserAuthSnapshot snapshot = userAuthCacheService.getUserAuth(userId);
+                        if (snapshot == null || !snapshot.isActive()) {
+                            SecurityContextHolder.clearContext();
+                            chain.doFilter(request, response);
+                            return;
+                        }
+                        if (snapshot.username() != null && !snapshot.username().isBlank()) {
+                            username = snapshot.username();
+                        }
+                        if (snapshot.role() != null && !snapshot.role().isBlank()) {
+                            role = snapshot.role();
+                        }
+                    } else if (userMapper != null) {
                         SysUser dbUser = userMapper.selectById(userId);
                         if (dbUser == null || !Integer.valueOf(1).equals(dbUser.getStatus())) {
                             SecurityContextHolder.clearContext();

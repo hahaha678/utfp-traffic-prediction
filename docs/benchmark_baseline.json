@@ -1,0 +1,130 @@
+{
+  "timestamp": "2026-12-21 23:22:06",
+  "mode": "baseline",
+  "baseUrl": "http://127.0.0.1:8080",
+  "stationsBefore": 8,
+  "summaryBefore": {
+    "totalStations": 8,
+    "totalFlow": 95418,
+    "pendingAlerts": 3
+  },
+  "middlewareStatusStart": {
+    "aiEngine": "Spring AI 1.0 (DeepSeek Online)",
+    "aiConfigured": true,
+    "cacheMode": "CAFFEINE_FALLBACK",
+    "redisOnline": false,
+    "eventBusMode": "LOCAL_ASYNC + WEBSOCKET",
+    "eventsPublished": 0,
+    "circuitBreakers": {
+      "pythonPredict": "CLOSED",
+      "deepseekAi": "CLOSED"
+    },
+    "deepseekRateLimitAvailable": 12
+  },
+  "warmup": {
+    "count": 20,
+    "wallTimeMs": 245.83,
+    "qps": 81.36,
+    "minMs": 3.9,
+    "avgMs": 12.22,
+    "p50Ms": 4.52,
+    "p95Ms": 30.24,
+    "p99Ms": 31.18,
+    "maxMs": 31.41,
+    "errors": 0
+  },
+  "dashboardColdRead": {
+    "count": 100,
+    "wallTimeMs": 241.68,
+    "qps": 413.76,
+    "minMs": 80.28,
+    "avgMs": 177.38,
+    "p50Ms": 191.69,
+    "p95Ms": 230.31,
+    "p99Ms": 234.3,
+    "maxMs": 234.91,
+    "concurrency": 100,
+    "totalRequests": 100,
+    "successCount": 100,
+    "errorCount": 0,
+    "httpStatusCodes": {
+      "200": 100
+    },
+    "apiCodes": {
+      "200": 100
+    },
+    "cacheMetricsBefore": null,
+    "cacheMetricsAfter": null,
+    "cacheMetricsDelta": null
+  },
+  "dashboardWarmRead": {
+    "count": 500,
+    "wallTimeMs": 279.24,
+    "qps": 1790.56,
+    "minMs": 3.55,
+    "avgMs": 45.96,
+    "p50Ms": 41.06,
+    "p95Ms": 97.24,
+    "p99Ms": 125.06,
+    "maxMs": 190.88,
+    "concurrency": 100,
+    "requestsPerWorker": 5,
+    "totalRequests": 500,
+    "successCount": 500,
+    "errorCount": 0,
+    "httpStatusCodes": {
+      "200": 500
+    },
+    "apiCodes": {
+      "200": 500
+    },
+    "cacheMetricsBefore": null,
+    "cacheMetricsAfter": null,
+    "cacheMetricsDelta": null
+  },
+  "alertOptimisticLock": {
+    "count": 20,
+    "wallTimeMs": 136.02,
+    "qps": 147.03,
+    "minMs": 80.31,
+    "avgMs": 104.02,
+    "p50Ms": 103.82,
+    "p95Ms": 131.19,
+    "p99Ms": 133.56,
+    "maxMs": 134.15,
+    "alertId": 37,
+    "initialVersion": 0,
+    "enrichedHasVersion": false,
+    "concurrency": 20,
+    "totalRequests": 20,
+    "httpStatusCodes": {
+      "200": 20
+    },
+    "apiCodes": {
+      "200": 20
+    },
+    "success200Count": 20,
+    "conflict409Count": 0,
+    "silentOverwriteCount": 19
+  },
+  "benchStationCleaned": true,
+  "stationsAfter": 8,
+  "summaryAfter": {
+    "totalStations": 8,
+    "totalFlow": 95418,
+    "pendingAlerts": 3
+  },
+  "middlewareStatusEnd": {
+    "aiEngine": "Spring AI 1.0 (DeepSeek Online)",
+    "aiConfigured": true,
+    "cacheMode": "CAFFEINE_FALLBACK",
+    "redisOnline": false,
+    "eventBusMode": "LOCAL_ASYNC + WEBSOCKET",
+    "eventsPublished": 21,
+    "circuitBreakers": {
+      "pythonPredict": "CLOSED",
+      "deepseekAi": "CLOSED"
+    },
+    "deepseekRateLimitAvailable": 12
+  }
+}

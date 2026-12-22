@@ -94,6 +94,7 @@ CREATE TABLE `congestion_alert` (
   `handle_note`   VARCHAR(500) NULL DEFAULT NULL COMMENT '人工审核与最终处置措施',
   `created_at`    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '预警生成时间',
   `handled_at`    DATETIME     NULL DEFAULT NULL COMMENT '处置完结时间',
+  `version`       INT          NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
   PRIMARY KEY (`id`),
   KEY `idx_alert_status_time` (`status`, `created_at`),
   CONSTRAINT `fk_alert_station` FOREIGN KEY (`station_id`) REFERENCES `road_station` (`id`) ON DELETE CASCADE,
