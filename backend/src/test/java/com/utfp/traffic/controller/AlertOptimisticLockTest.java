@@ -3,9 +3,15 @@ package com.utfp.traffic.controller;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.utfp.traffic.client.DeepSeekClient;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.common.ConflictException;
+import com.utfp.traffic.dto.alert.AiChatRequest;
+import com.utfp.traffic.dto.alert.DispatchAlertRequest;
+import com.utfp.traffic.dto.alert.HandleAlertRequest;
+import com.utfp.traffic.dto.user.CreateUserRequest;
+import com.utfp.traffic.dto.user.LoginRequest;
 import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.SysAuditLog;
@@ -21,7 +27,9 @@ import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.mapper.TrafficRecordMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
+import com.utfp.traffic.service.AlertService;
 import com.utfp.traffic.service.AsyncAuditLogService;
+import com.utfp.traffic.vo.alert.AlertVO;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
@@ -49,7 +57,6 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BooleanSupplier;
@@ -101,10 +108,11 @@ class AlertOptimisticLockTest {
         aiSseExecutor = new ControlledSseExecutor();
         asyncAuditLogService = new RecordingAsyncAuditLogService(auditLogMapper);
 
-        AlertController rawController = new AlertController(
-                alertMapper, stationMapper, recordMapper, auditLogMapper,
-                userMapper, deepSeekClient, cacheAndLockService, alertEventBus,
-                aiSseExecutor, asyncAuditLogService);
+        AlertService alertService = new AlertService(
+                alertMapper, stationMapper, recordMapper, userMapper,
+                deepSeekClient, cacheAndLockService, alertEventBus,
+                aiSseExecutor, null);
+        AlertController rawController = new AlertController(alertService);
         AspectJProxyFactory proxyFactory = new AspectJProxyFactory(rawController);
         proxyFactory.setProxyTargetClass(true);
         proxyFactory.addAspect(new AuditLogAspect(asyncAuditLogService));
@@ -147,10 +155,12 @@ class AlertOptimisticLockTest {
 
         ApiResponse<?> resp = controller.list(null, null, null, null);
         assertEquals(200, resp.getCode());
-        List<Map<String, Object>> items = (List<Map<String, Object>>) resp.getData();
+        List<AlertVO> items = (List<AlertVO>) resp.getData();
         assertEquals(2, items.size());
-        assertEquals(3, items.get(0).get("version"));
-        assertEquals(0, items.get(1).get("version"));
+        assertEquals(3, items.get(0).version());
+        assertEquals(0, items.get(1).version());
+        assertEquals("经十路与历山路交叉口", items.get(0).stationName());
+        assertEquals("历下区", items.get(0).district());
     }
 
     @Test
@@ -173,7 +183,7 @@ class AlertOptimisticLockTest {
         when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
 
         ApiResponse<CongestionAlert> resp = controller.handle(
-                10L, new AlertController.HandleAlertReq("已延长绿灯配时 15 秒", 2), dispatcherAuth, httpReq);
+                10L, new HandleAlertRequest("已延长绿灯配时 15 秒", 2), dispatcherAuth);
 
         assertEquals(200, resp.getCode());
         assertNotNull(resp.getData());
@@ -207,7 +217,7 @@ class AlertOptimisticLockTest {
         when(httpReq.getRemoteAddr()).thenReturn("10.0.0.1");
 
         ApiResponse<CongestionAlert> resp = controller.handle(
-                11L, new AlertController.HandleAlertReq("旧版调用处置"), dispatcherAuth, httpReq);
+                11L, new HandleAlertRequest("旧版调用处置"), dispatcherAuth);
 
         assertEquals(200, resp.getCode());
         assertEquals(5, resp.getData().getVersion());
@@ -229,7 +239,7 @@ class AlertOptimisticLockTest {
                 .thenReturn(0);
 
         ConflictException ex = assertThrows(ConflictException.class, () ->
-                controller.handle(12L, new AlertController.HandleAlertReq("并发抢单处置", 0), dispatcherAuth, httpReq));
+                controller.handle(12L, new HandleAlertRequest("并发抢单处置", 0), dispatcherAuth));
 
         assertEquals("该预警工单已被他人处置或状态已变更，请刷新后重试", ex.getMessage());
         assertTrue(cacheAndLockService.evictedKeys.isEmpty());
@@ -255,8 +265,8 @@ class AlertOptimisticLockTest {
 
         when(alertMapper.selectById(20L)).thenReturn(alert);
         when(stationMapper.selectById(200L)).thenReturn(station);
-        when(stationMapper.selectList(any())).thenReturn(List.of());
-        when(recordMapper.selectOne(any())).thenReturn(null);
+        when(stationMapper.selectPage(any(Page.class), any())).thenReturn(Page.of(1, 6, false));
+        when(recordMapper.selectPage(any(Page.class), any())).thenReturn(Page.of(1, 1, false));
         deepSeekClient.stubAdvice = "AI 疏导预案：东西向绿灯延长 15 秒";
 
         SseEmitter emitter = controller.streamAiAdvice(20L);
@@ -277,6 +287,7 @@ class AlertOptimisticLockTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void streamAiAdviceCatchesRejectedExecutionAndSendsFallbackSseEvents() {
         CongestionAlert alert = new CongestionAlert();
         alert.setId(30L);
@@ -286,19 +297,20 @@ class AlertOptimisticLockTest {
 
         when(alertMapper.selectById(30L)).thenReturn(alert);
         when(stationMapper.selectById(300L)).thenReturn(null);
-        when(recordMapper.selectOne(any())).thenReturn(null);
+        when(recordMapper.selectPage(any(Page.class), any())).thenReturn(Page.of(1, 1, false));
         aiSseExecutor.rejectionToThrow = new RejectedExecutionException("aiSseExecutor queue full");
 
         RecordingSseEmitter recordingEmitter = new RecordingSseEmitter();
-        AlertController spyController = new AlertController(
-                alertMapper, stationMapper, recordMapper, auditLogMapper,
-                userMapper, deepSeekClient, cacheAndLockService, alertEventBus,
-                aiSseExecutor, asyncAuditLogService) {
+        AlertService spyService = new AlertService(
+                alertMapper, stationMapper, recordMapper, userMapper,
+                deepSeekClient, cacheAndLockService, alertEventBus,
+                aiSseExecutor, null) {
             @Override
-            SseEmitter createSseEmitter() {
+            protected SseEmitter createSseEmitter() {
                 return recordingEmitter;
             }
         };
+        AlertController spyController = new AlertController(spyService);
 
         SseEmitter returned = assertDoesNotThrow(() -> spyController.streamAiAdvice(30L));
         assertSame(recordingEmitter, returned);
@@ -312,6 +324,7 @@ class AlertOptimisticLockTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void streamAiChatCatchesTaskRejectedExceptionAndSendsFallbackSseEvents() {
         CongestionAlert alert = new CongestionAlert();
         alert.setId(31L);
@@ -320,22 +333,23 @@ class AlertOptimisticLockTest {
 
         when(alertMapper.selectById(31L)).thenReturn(alert);
         when(stationMapper.selectById(301L)).thenReturn(null);
-        when(recordMapper.selectOne(any())).thenReturn(null);
+        when(recordMapper.selectPage(any(Page.class), any())).thenReturn(Page.of(1, 1, false));
         aiSseExecutor.rejectionToThrow = new TaskRejectedException("aiSseExecutor rejected");
 
         RecordingSseEmitter recordingEmitter = new RecordingSseEmitter();
-        AlertController spyController = new AlertController(
-                alertMapper, stationMapper, recordMapper, auditLogMapper,
-                userMapper, deepSeekClient, cacheAndLockService, alertEventBus,
-                aiSseExecutor, asyncAuditLogService) {
+        AlertService spyService = new AlertService(
+                alertMapper, stationMapper, recordMapper, userMapper,
+                deepSeekClient, cacheAndLockService, alertEventBus,
+                aiSseExecutor, null) {
             @Override
-            SseEmitter createSseEmitter() {
+            protected SseEmitter createSseEmitter() {
                 return recordingEmitter;
             }
         };
+        AlertController spyController = new AlertController(spyService);
 
         SseEmitter returned = assertDoesNotThrow(() ->
-                spyController.streamAiChat(31L, new AlertController.AiChatReq("周边绕行方案？")));
+                spyController.streamAiChat(31L, new AiChatRequest("周边绕行方案？")));
         assertSame(recordingEmitter, returned);
         assertTrue(recordingEmitter.completed);
         assertFalse(recordingEmitter.completedWithError);
@@ -347,32 +361,40 @@ class AlertOptimisticLockTest {
 
     @Test
     void rateLimitAndIdempotentAnnotationsConfiguredOnControllers() throws NoSuchMethodException {
-        Method dispatchMethod = AlertController.class.getMethod(
-                "dispatch", AlertController.DispatchAlertReq.class, Authentication.class, HttpServletRequest.class);
+        Method dispatchMethod = AlertController.class.getMethod("dispatch", DispatchAlertRequest.class);
         assertNotNull(dispatchMethod.getAnnotation(Idempotent.class));
+        AuditLog dispatchAudit = dispatchMethod.getAnnotation(AuditLog.class);
+        assertNotNull(dispatchAudit);
+        assertEquals("DISPATCH_ALERT", dispatchAudit.action());
 
         Method handleMethod = AlertController.class.getMethod(
-                "handle", Long.class, AlertController.HandleAlertReq.class, Authentication.class, HttpServletRequest.class);
+                "handle", Long.class, HandleAlertRequest.class, Authentication.class);
         assertNotNull(handleMethod.getAnnotation(Idempotent.class));
         AuditLog handleAudit = handleMethod.getAnnotation(AuditLog.class);
         assertNotNull(handleAudit);
         assertEquals("HANDLE_ALERT", handleAudit.action());
 
-        Method createUserMethod = UserController.class.getMethod(
-                "create", UserController.CreateUserRequest.class, Authentication.class, HttpServletRequest.class);
+        Method createUserMethod = UserController.class.getMethod("create", CreateUserRequest.class);
         assertNotNull(createUserMethod.getAnnotation(Idempotent.class));
         AuditLog createUserAudit = createUserMethod.getAnnotation(AuditLog.class);
         assertNotNull(createUserAudit);
         assertEquals("CREATE_USER", createUserAudit.action());
 
-        Method loginMethod = AuthController.class.getMethod(
-                "login", AuthController.LoginRequest.class, HttpServletRequest.class);
+        Method deleteUserMethod = UserController.class.getMethod("delete", Long.class, Authentication.class);
+        AuditLog deleteUserAudit = deleteUserMethod.getAnnotation(AuditLog.class);
+        assertNotNull(deleteUserAudit);
+        assertEquals("DELETE_USER", deleteUserAudit.action());
+
+        Method loginMethod = AuthController.class.getMethod("login", LoginRequest.class);
         RateLimit loginLimit = loginMethod.getAnnotation(RateLimit.class);
         assertNotNull(loginLimit);
         assertEquals(RateLimit.Dimension.IP, loginLimit.dimension());
         assertEquals(20, loginLimit.maxRequests());
         assertEquals(60, loginLimit.windowSeconds());
         assertEquals("auth:login", loginLimit.key());
+        AuditLog loginAudit = loginMethod.getAnnotation(AuditLog.class);
+        assertNotNull(loginAudit);
+        assertEquals("LOGIN", loginAudit.action());
 
         Method runPredictMethod = PredictionController.class.getMethod(
                 "run", PredictionController.RunPredictReq.class, Authentication.class);
@@ -405,6 +427,10 @@ class AlertOptimisticLockTest {
         assertEquals(RateLimit.Dimension.USER, alertsLimit.dimension());
         assertEquals(15, alertsLimit.maxRequests());
         assertEquals(60, alertsLimit.windowSeconds());
+
+        assertEquals(1, AlertController.class.getConstructors().length);
+        assertEquals(1, UserController.class.getConstructors().length);
+        assertEquals(1, AuthController.class.getConstructors().length);
     }
 
     private static class StubDeepSeekClient extends DeepSeekClient {
