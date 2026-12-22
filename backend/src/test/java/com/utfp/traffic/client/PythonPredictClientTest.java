@@ -3,15 +3,34 @@ package com.utfp.traffic.client;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerAspect;
+import io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerConfigurationProperties;
+import io.github.resilience4j.spring6.fallback.FallbackDecorators;
+import io.github.resilience4j.spring6.fallback.FallbackExecutor;
+import io.github.resilience4j.spring6.spelresolver.DefaultSpelResolver;
+import io.github.resilience4j.spring6.spelresolver.SpelResolver;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.EnableAspectJAutoProxy;
+import org.springframework.core.StandardReflectionParameterNameDiscoverer;
+import org.springframework.expression.spel.standard.SpelExpressionParser;
 
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -19,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class PythonPredictClientTest {
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final LocalFallbackPredictor localFallbackPredictor = new LocalFallbackPredictor();
 
     private List<Map<String, Object>> sampleHistory(int count) {
         List<Map<String, Object>> history = new ArrayList<>();
@@ -31,15 +51,14 @@ class PythonPredictClientTest {
     }
 
     @Test
-    void predictCompareFallsBackWhenPythonServiceUnreachable() {
-        PythonPredictClient client = new PythonPredictClient("http://127.0.0.1:19999", 500, objectMapper);
+    void localFallbackCompareProducesDistinctSeriesAndValidMetrics() {
         List<Map<String, Object>> history = sampleHistory(20);
         List<Double> neighbors = List.of(1080.0, 1240.0, 1150.0);
 
-        PythonPredictClient.CompareResult result = client.predictCompare(1L, 8, history, neighbors);
+        PythonPredictClient.CompareResult result = localFallbackPredictor.fallbackCompare(8, history, neighbors, 0);
 
         assertNotNull(result);
-        assertTrue(result.fallback(), "Should fall back when Python microservice is unreachable");
+        assertTrue(result.fallback());
         assertNotNull(result.mlpNn());
         assertNotNull(result.ewma());
         assertEquals(8, result.mlpNn().predictedSeries().size());
@@ -70,20 +89,91 @@ class PythonPredictClientTest {
     }
 
     @Test
-    void fallbackHeuristicMetricsUseRealBacktestInsteadOfFixedEwmaRatio() {
-        PythonPredictClient client = new PythonPredictClient("http://127.0.0.1:19999", 500, objectMapper);
-        // 构造纯线性增长序列：EWMA 趋势模型在无周期噪声下几乎零误差，而带周期项的启发式降级曲线会产生真实回测误差
+    void localFallbackHeuristicMetricsUseRealBacktestInsteadOfFixedEwmaRatio() {
         List<Map<String, Object>> linearHistory = new ArrayList<>();
         LocalDateTime t = LocalDateTime.of(2026, 12, 20, 8, 0, 0);
         for (int i = 0; i < 20; i++) {
             linearHistory.add(Map.of("time", t.plusMinutes(i * 15L).format(FMT), "flow", 800 + i * 25));
         }
 
-        PythonPredictClient.CompareResult result = client.predictCompare(1L, 6, linearHistory, List.of());
+        PythonPredictClient.CompareResult result =
+                localFallbackPredictor.fallbackCompare(6, linearHistory, List.of(), 0);
 
         assertTrue(result.fallback());
         assertTrue(result.mlpNn().mae() > result.ewma().mae(),
                 "Real backtest should not artificially force fallback heuristic MAE below EWMA MAE");
+    }
+
+    @Test
+    void localFallbackCompareModelsMirrorsMlpHeuristicAndMarksFallback() {
+        List<Map<String, Object>> history = sampleHistory(20);
+        List<Double> neighbors = List.of(1080.0, 1240.0, 1150.0);
+
+        PythonPredictClient.CompareModelsResult result =
+                localFallbackPredictor.fallbackCompareModels(6, history, neighbors, 0);
+
+        assertNotNull(result);
+        assertTrue(result.fallback());
+        assertFalse(result.dlModelReady());
+        assertEquals("MLP_NN_FALLBACK", result.stGruModelUsed());
+        assertEquals(6, result.stGru().predictedSeries().size());
+        assertEquals(6, result.mlpNn().predictedSeries().size());
+        assertEquals(6, result.ewma().predictedSeries().size());
+        assertEquals(result.mlpNn().predictedSeries(), result.stGru().predictedSeries());
+        assertEquals(result.mlpNn().mae(), result.stGru().mae());
+        assertEquals(result.mlpNn().rmse(), result.stGru().rmse());
+        assertEquals(result.mlpNn().mape(), result.stGru().mape());
+        assertNotEquals(result.mlpNn().predictedSeries(), result.ewma().predictedSeries(),
+                "Fallback heuristic series should remain distinct from EWMA");
+    }
+
+    @Test
+    void predictSendsExpectedContractPropagatesTraceIdAndParsesResponse() throws Exception {
+        AtomicReference<String> capturedBody = new AtomicReference<>("");
+        AtomicReference<String> capturedTraceId = new AtomicReference<>("");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/predict/short-term", exchange -> {
+            capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            capturedTraceId.set(exchange.getRequestHeaders().getFirst("X-Trace-Id"));
+            byte[] out = """
+                    {
+                      "model_used": "MLP_NN",
+                      "predicted_series": [
+                        {"time": "2026-12-20 13:15:00", "flow": 1120},
+                        {"time": "13:30", "flow": 1185}
+                      ],
+                      "metrics": {"mae": 30.5, "rmse": 42.0, "mape": 3.8}
+                    }
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.start();
+        MDC.put("traceId", "trace-short-term-01");
+        try {
+            int port = server.getAddress().getPort();
+            PythonPredictClient client = new PythonPredictClient("http://127.0.0.1:" + port, 2000, objectMapper);
+            PythonPredictClient.PredictResult result = client.predict(3L, "MLP_NN", 2, sampleHistory(6));
+
+            assertFalse(result.fallback());
+            assertEquals("MLP_NN", result.modelUsed());
+            assertEquals(2, result.predictedSeries().size());
+            assertEquals("13:15", result.predictedSeries().get(0).get("time"));
+            assertEquals(1185, ((Number) result.predictedSeries().get(1).get("flow")).intValue());
+            assertEquals(30.5, result.mae());
+            assertEquals("trace-short-term-01", capturedTraceId.get());
+
+            JsonNode reqJson = objectMapper.readTree(capturedBody.get());
+            assertEquals(3L, reqJson.path("station_id").asLong());
+            assertEquals("MLP_NN", reqJson.path("model_name").asText());
+            assertEquals(2, reqJson.path("horizon_steps").asInt());
+        } finally {
+            MDC.remove("traceId");
+            server.stop(0);
+        }
     }
 
     @Test
@@ -281,29 +371,166 @@ class PythonPredictClientTest {
     }
 
     @Test
-    void predictCompareModelsFallsBackWhenPythonServiceUnreachable() {
-        PythonPredictClient client = new PythonPredictClient("http://127.0.0.1:19999", 500, objectMapper);
-        List<Map<String, Object>> history = sampleHistory(20);
-        List<Double> neighbors = List.of(1080.0, 1240.0, 1150.0);
+    void rawClientThrowsOnHttp500OrEmptySeriesSoCircuitBreakerCanTrip() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/predict/short-term", exchange -> {
+            byte[] out = "{\"predicted_series\":[]}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.createContext("/predict/compare-models", exchange -> {
+            byte[] out = "{\"detail\":\"internal error\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(500, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            PythonPredictClient rawClient = new PythonPredictClient("http://127.0.0.1:" + port, 2000, objectMapper);
 
-        PythonPredictClient.CompareModelsResult result =
-                client.predictCompareModels(1L, 6, history, neighbors);
+            assertThrows(RuntimeException.class,
+                    () -> rawClient.predict(1L, "EWMA", 2, sampleHistory(6)),
+                    "Empty predicted_series must throw so Resilience4j records a failure");
+            assertThrows(RuntimeException.class,
+                    () -> rawClient.predictCompareModels(1L, 2, sampleHistory(6), List.of()),
+                    "HTTP 500 must throw so Resilience4j records a failure");
+        } finally {
+            server.stop(0);
+        }
+    }
 
-        assertNotNull(result);
-        assertTrue(result.fallback(), "Should fall back when Python microservice is unreachable");
-        assertFalse(result.dlModelReady());
-        assertEquals("MLP_NN_FALLBACK", result.stGruModelUsed());
-        assertNotNull(result.stGru());
-        assertNotNull(result.mlpNn());
-        assertNotNull(result.ewma());
-        assertEquals(6, result.stGru().predictedSeries().size());
-        assertEquals(6, result.mlpNn().predictedSeries().size());
-        assertEquals(6, result.ewma().predictedSeries().size());
-        assertEquals(result.mlpNn().predictedSeries(), result.stGru().predictedSeries());
-        assertEquals(result.mlpNn().mae(), result.stGru().mae());
-        assertEquals(result.mlpNn().rmse(), result.stGru().rmse());
-        assertEquals(result.mlpNn().mape(), result.stGru().mape());
-        assertNotEquals(result.mlpNn().predictedSeries(), result.ewma().predictedSeries(),
-                "Fallback heuristic series should remain distinct from EWMA");
+    @Test
+    void circuitBreakerAopProxyRoutesFailuresToLocalFallbackAndOpensCircuit() throws Exception {
+        AtomicInteger httpHits = new AtomicInteger(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/predict/compare-models", exchange -> {
+            httpHits.incrementAndGet();
+            byte[] out = "{\"error\":\"boom\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(500, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.createContext("/predict/short-term", exchange -> {
+            httpHits.incrementAndGet();
+            byte[] out = "{\"error\":\"boom\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(500, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.createContext("/predict/compare", exchange -> {
+            httpHits.incrementAndGet();
+            byte[] out = "{\"error\":\"boom\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(500, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.start();
+
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
+            ctx.registerBean("predictBaseUrl", String.class, () -> baseUrl);
+            ctx.register(CircuitBreakerTestConfig.class);
+            ctx.refresh();
+
+            PythonPredictClient proxiedClient = ctx.getBean(PythonPredictClient.class);
+            CircuitBreakerRegistry registry = ctx.getBean(CircuitBreakerRegistry.class);
+            CircuitBreaker cb = registry.circuitBreaker(PythonPredictClient.CIRCUIT_BREAKER_NAME);
+
+            List<Map<String, Object>> history = sampleHistory(20);
+            List<Double> neighbors = List.of(1080.0, 1240.0, 1150.0);
+
+            // Call 1 (compare-models): hits HTTP 500 -> AOP fallback returns local 3-model result
+            PythonPredictClient.CompareModelsResult r1 =
+                    proxiedClient.predictCompareModels(1L, 6, history, neighbors);
+            assertTrue(r1.fallback(), "1st failure should route to LocalFallbackPredictor");
+            assertFalse(r1.dlModelReady());
+            assertEquals("MLP_NN_FALLBACK", r1.stGruModelUsed());
+            assertEquals(6, r1.stGru().predictedSeries().size());
+            assertEquals(1, httpHits.get());
+            assertEquals(CircuitBreaker.State.CLOSED, cb.getState());
+
+            // Call 2 (predict): hits HTTP 500 -> reaches minimumNumberOfCalls=2 with 100% failure -> OPEN
+            PythonPredictClient.PredictResult r2 = proxiedClient.predict(1L, "MLP_NN", 4, history);
+            assertTrue(r2.fallback());
+            assertEquals("EWMA_FALLBACK", r2.modelUsed());
+            assertEquals(4, r2.predictedSeries().size());
+            assertEquals(2, httpHits.get());
+            assertEquals(CircuitBreaker.State.OPEN, cb.getState(),
+                    "Circuit breaker should open after 2 consecutive failures");
+
+            // Call 3 (predictCompare while OPEN): short-circuited without hitting HTTP server!
+            PythonPredictClient.CompareResult r3 = proxiedClient.predictCompare(1L, 6, history, neighbors);
+            assertTrue(r3.fallback());
+            assertEquals(6, r3.mlpNn().predictedSeries().size());
+            assertEquals(6, r3.ewma().predictedSeries().size());
+            assertEquals(2, httpHits.get(),
+                    "When circuit is OPEN, call must short-circuit directly to fallback without HTTP call");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Configuration
+    @EnableAspectJAutoProxy
+    static class CircuitBreakerTestConfig {
+
+        @Bean
+        ObjectMapper objectMapper() {
+            return new ObjectMapper();
+        }
+
+        @Bean
+        LocalFallbackPredictor localFallbackPredictor() {
+            return new LocalFallbackPredictor();
+        }
+
+        @Bean
+        CircuitBreakerRegistry circuitBreakerRegistry() {
+            CircuitBreakerConfig cfg = CircuitBreakerConfig.custom()
+                    .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+                    .slidingWindowSize(4)
+                    .minimumNumberOfCalls(2)
+                    .failureRateThreshold(50.0f)
+                    .waitDurationInOpenState(Duration.ofSeconds(30))
+                    .build();
+            CircuitBreakerRegistry registry = CircuitBreakerRegistry.of(cfg);
+            registry.circuitBreaker(PythonPredictClient.CIRCUIT_BREAKER_NAME, cfg);
+            return registry;
+        }
+
+        @Bean
+        CircuitBreakerAspect circuitBreakerAspect(CircuitBreakerRegistry registry) {
+            SpelResolver spelResolver = new DefaultSpelResolver(
+                    new SpelExpressionParser(),
+                    new StandardReflectionParameterNameDiscoverer(),
+                    null);
+            FallbackExecutor fallbackExecutor = new FallbackExecutor(
+                    spelResolver, new FallbackDecorators(List.of()));
+            return new CircuitBreakerAspect(
+                    new CircuitBreakerConfigurationProperties(),
+                    registry,
+                    List.of(),
+                    fallbackExecutor,
+                    spelResolver);
+        }
+
+        @Bean
+        PythonPredictClient pythonPredictClient(String predictBaseUrl,
+                                                ObjectMapper objectMapper,
+                                                LocalFallbackPredictor localFallbackPredictor) {
+            return new PythonPredictClient(predictBaseUrl, 1500, objectMapper, localFallbackPredictor);
+        }
     }
 }
