@@ -64,6 +64,8 @@ public class TraceIdFilter extends OncePerRequestFilter {
             try {
                 long elapsedMs = Math.max(0L, (nanoTimeSupplier.getAsLong() - startNs) / 1_000_000L);
                 String uri = request.getRequestURI();
+                log.debug("request method={} uri={} status={} elapsedMs={}ms",
+                        request.getMethod(), uri, response.getStatus(), elapsedMs);
                 if (elapsedMs >= slowThresholdMs && !isExcludedFromSlowTracking(uri)) {
                     int status = response.getStatus();
                     log.warn("Slow request detected: method={} uri={} status={} elapsedMs={}ms thresholdMs={}ms",

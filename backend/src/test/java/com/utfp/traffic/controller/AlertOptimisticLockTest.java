@@ -143,8 +143,7 @@ class AlertOptimisticLockTest {
         nullVersion.setVersion(null);
 
         when(alertMapper.selectList(any())).thenReturn(List.of(withVersion, nullVersion));
-        when(stationMapper.selectList(isNull())).thenReturn(List.of(station));
-        when(userMapper.selectList(isNull())).thenReturn(List.of());
+        when(stationMapper.selectByIds(anyCollection())).thenReturn(List.of(station));
 
         ApiResponse<?> resp = controller.list(null, null, null, null);
         assertEquals(200, resp.getCode());

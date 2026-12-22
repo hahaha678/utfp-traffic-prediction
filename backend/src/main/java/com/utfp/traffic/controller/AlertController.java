@@ -92,7 +92,8 @@ public class AlertController {
         this.asyncAuditLogService = asyncAuditLogService;
     }
 
-    @GetMapping
+    // 同时接受无尾斜杠与尾斜杠路径，兼容经 Nginx/其他代理可能产生的尾斜杠请求形式
+    @GetMapping({"", "/"})
     public ApiResponse<?> list(@RequestParam(required = false) Integer status,
                                @RequestParam(required = false) Long stationId,
                                @RequestParam(required = false) Integer page,
@@ -130,11 +131,39 @@ public class AlertController {
     }
 
     private List<Map<String, Object>> enrichAlerts(List<CongestionAlert> alerts) {
+        if (alerts == null || alerts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<Long> stationIds = new HashSet<>();
+        Set<Long> handlerIds = new HashSet<>();
+        for (CongestionAlert a : alerts) {
+            if (a.getStationId() != null) {
+                stationIds.add(a.getStationId());
+            }
+            if (a.getHandlerId() != null) {
+                handlerIds.add(a.getHandlerId());
+            }
+        }
+
         Map<Long, RoadStation> stMap = new HashMap<>();
-        for (RoadStation s : stationMapper.selectList(null)) stMap.put(s.getId(), s);
+        if (!stationIds.isEmpty()) {
+            List<RoadStation> stations = stationMapper.selectByIds(stationIds);
+            if (stations != null) {
+                for (RoadStation s : stations) {
+                    stMap.put(s.getId(), s);
+                }
+            }
+        }
 
         Map<Long, SysUser> userMap = new HashMap<>();
-        for (SysUser u : userMapper.selectList(null)) userMap.put(u.getId(), u);
+        if (!handlerIds.isEmpty()) {
+            List<SysUser> users = userMapper.selectByIds(handlerIds);
+            if (users != null) {
+                for (SysUser u : users) {
+                    userMap.put(u.getId(), u);
+                }
+            }
+        }
 
         List<Map<String, Object>> result = new ArrayList<>();
         for (CongestionAlert a : alerts) {
