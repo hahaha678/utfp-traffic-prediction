@@ -13,8 +13,8 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GlobalExceptionHandlerTest {
 
@@ -52,10 +52,12 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
-    void handleGenericReturns500WithMessage() throws Exception {
-        ApiResponse<Void> resp = handler.handleGeneric(new RuntimeException("boom"));
+    void handleGenericReturns500WithoutLeakingInternalMessage() throws Exception {
+        ApiResponse<Void> resp = handler.handleGeneric(new RuntimeException("SQLException: secret_table_boom"));
         assertEquals(500, resp.getCode());
-        assertTrue(resp.getMessage().contains("boom"));
+        assertEquals(GlobalExceptionHandler.GENERIC_ERROR_MESSAGE, resp.getMessage());
+        assertFalse(resp.getMessage().contains("secret_table_boom"));
+        assertFalse(resp.getMessage().contains("SQLException"));
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, statusOf("handleGeneric", Exception.class));
     }
 

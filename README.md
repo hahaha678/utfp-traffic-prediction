@@ -1,7 +1,7 @@
 # UTFP 城市交通流量监测与短时预测系统
 
 [![CI](https://github.com/hahaha678/utfp-traffic-prediction/actions/workflows/ci.yml/badge.svg)](https://github.com/hahaha678/utfp-traffic-prediction/actions/workflows/ci.yml)
-![version](https://img.shields.io/badge/version-2.0.0-blue)
+![version](https://img.shields.io/badge/version-2.1.0-blue)
 ![JDK](https://img.shields.io/badge/JDK-21%2B-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.5-6DB33F)
 ![Spring AI](https://img.shields.io/badge/Spring%20AI-1.0-6DB33F)

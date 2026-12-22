@@ -85,10 +85,12 @@ public class GlobalExceptionHandler {
         return ApiResponse.fail(405, "请求方法不被允许");
     }
 
+    public static final String GENERIC_ERROR_MESSAGE = "系统内部异常，请稍后重试";
+
     @ExceptionHandler(Exception.class)
     @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
     public ApiResponse<Void> handleGeneric(Exception ex) {
         log.error("系统内部异常", ex);
-        return ApiResponse.fail(500, "系统内部异常: " + ex.getMessage());
+        return ApiResponse.fail(500, GENERIC_ERROR_MESSAGE);
     }
 }
