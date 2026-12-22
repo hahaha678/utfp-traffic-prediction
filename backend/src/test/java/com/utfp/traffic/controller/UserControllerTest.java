@@ -1,6 +1,10 @@
 package com.utfp.traffic.controller;
 
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.utfp.traffic.common.ApiResponse;
+import com.utfp.traffic.dto.user.CreateUserRequest;
+import com.utfp.traffic.dto.user.ResetPasswordRequest;
+import com.utfp.traffic.dto.user.UpdateUserRequest;
 import com.utfp.traffic.entity.SysAuditLog;
 import com.utfp.traffic.entity.SysUser;
 import com.utfp.traffic.infra.AuditLogAspect;
@@ -12,6 +16,9 @@ import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.mapper.SysUserMapper;
 import com.utfp.traffic.security.JwtAuthFilter;
 import com.utfp.traffic.service.AsyncAuditLogService;
+import com.utfp.traffic.service.UserService;
+import com.utfp.traffic.vo.PageResult;
+import com.utfp.traffic.vo.user.UserVO;
 import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,7 +38,6 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -59,10 +65,10 @@ class UserControllerTest {
     @BeforeEach
     void setUp() {
         AsyncAuditLogService asyncAuditLogService = new AsyncAuditLogService(auditLogMapper);
-        UserController rawController = new UserController(
-                userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper,
-                passwordEncoder, null, asyncAuditLogService);
-        controller = wrapWithAuditAspect(rawController, asyncAuditLogService);
+        UserService userService = new UserService(
+                userMapper, predictionTaskMapper, congestionAlertMapper,
+                passwordEncoder, null, null);
+        controller = wrapWithAuditAspect(new UserController(userService), asyncAuditLogService);
 
         JwtAuthFilter.LoginUser principal = new JwtAuthFilter.LoginUser(1L, "admin", "ADMIN");
         adminAuth = new UsernamePasswordAuthenticationToken(principal, null, List.of());
@@ -84,6 +90,7 @@ class UserControllerTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void listReturnsMaskedUserVOsAndClampsPagination() {
         SysUser u = new SysUser();
         u.setId(1L);
@@ -94,20 +101,26 @@ class UserControllerTest {
         u.setStatus(1);
         u.setCreatedAt(LocalDateTime.of(2026, 1, 1, 8, 0));
 
-        when(userMapper.selectCount(any())).thenReturn(1L);
-        when(userMapper.selectList(any())).thenReturn(List.of(u));
+        when(userMapper.selectPage(any(Page.class), any())).thenAnswer(inv -> {
+            Page<SysUser> reqPage = inv.getArgument(0);
+            reqPage.setTotal(1L);
+            reqPage.setRecords(List.of(u));
+            return reqPage;
+        });
 
-        ApiResponse<Map<String, Object>> resp = controller.list(null, null, null, 0, 500);
+        ApiResponse<PageResult<UserVO>> resp = controller.list(null, null, null, 0, 500);
         assertEquals(200, resp.getCode());
-        Map<String, Object> data = resp.getData();
-        assertEquals(1L, data.get("total"));
-        assertEquals(1, data.get("page"));
-        assertEquals(100, data.get("size"));
-        @SuppressWarnings("unchecked")
-        List<UserController.UserVO> records = (List<UserController.UserVO>) data.get("records");
+        PageResult<UserVO> data = resp.getData();
+        assertNotNull(data);
+        assertEquals(1L, data.total());
+        assertEquals(1, data.page());
+        assertEquals(100, data.size());
+        List<UserVO> records = data.records();
         assertEquals(1, records.size());
         assertEquals("admin", records.get(0).username());
         assertEquals("系统管理员", records.get(0).realName());
+        verify(userMapper, never()).selectCount(any());
+        verify(userMapper, never()).selectList(any());
     }
 
     @Test
@@ -121,9 +134,8 @@ class UserControllerTest {
             return 1;
         }).when(userMapper).insert(any(SysUser.class));
 
-        ApiResponse<UserController.UserVO> resp = controller.create(
-                new UserController.CreateUserRequest("  op1  ", "secret123", "调度员1", "dispatcher", null),
-                adminAuth, httpReq);
+        ApiResponse<UserVO> resp = controller.create(
+                new CreateUserRequest("  op1  ", "secret123", "调度员1", "dispatcher", null));
         assertEquals(200, resp.getCode());
         assertEquals("op1", resp.getData().username());
         assertEquals("DISPATCHER", resp.getData().role());
@@ -136,8 +148,7 @@ class UserControllerTest {
         assertEquals("127.0.0.1", auditCaptor.getValue().getClientIp());
 
         assertThrows(IllegalArgumentException.class, () -> controller.create(
-                new UserController.CreateUserRequest("op2", "123", "短密码", "DISPATCHER", 1),
-                adminAuth, httpReq));
+                new CreateUserRequest("op2", "123", "短密码", "DISPATCHER", 1)));
         verify(auditLogMapper, times(1)).insert(any(SysAuditLog.class));
     }
 
@@ -152,11 +163,11 @@ class UserControllerTest {
         when(userMapper.selectById(1L)).thenReturn(self);
 
         IllegalArgumentException disableSelf = assertThrows(IllegalArgumentException.class, () ->
-                controller.update(1L, new UserController.UpdateUserRequest(null, null, 0), adminAuth, httpReq));
+                controller.update(1L, new UpdateUserRequest(null, null, 0), adminAuth));
         assertTrue(disableSelf.getMessage().contains("停用当前登录"));
 
         IllegalArgumentException demoteSelf = assertThrows(IllegalArgumentException.class, () ->
-                controller.update(1L, new UserController.UpdateUserRequest(null, "DISPATCHER", null), adminAuth, httpReq));
+                controller.update(1L, new UpdateUserRequest(null, "DISPATCHER", null), adminAuth));
         assertTrue(demoteSelf.getMessage().contains("降级"));
 
         SysUser otherAdmin = new SysUser();
@@ -169,7 +180,7 @@ class UserControllerTest {
         when(userMapper.selectCount(any())).thenReturn(0L);
 
         IllegalArgumentException lastAdmin = assertThrows(IllegalArgumentException.class, () ->
-                controller.update(2L, new UserController.UpdateUserRequest(null, null, 0), adminAuth, httpReq));
+                controller.update(2L, new UpdateUserRequest(null, null, 0), adminAuth));
         assertTrue(lastAdmin.getMessage().contains("最后一个管理员"));
     }
 
@@ -182,7 +193,7 @@ class UserControllerTest {
         self.setStatus(1);
         when(userMapper.selectById(1L)).thenReturn(self);
 
-        assertThrows(IllegalArgumentException.class, () -> controller.delete(1L, adminAuth, httpReq));
+        assertThrows(IllegalArgumentException.class, () -> controller.delete(1L, adminAuth));
 
         SysUser builtinAdmin = new SysUser();
         builtinAdmin.setId(10L);
@@ -192,7 +203,7 @@ class UserControllerTest {
         when(userMapper.selectById(10L)).thenReturn(builtinAdmin);
 
         IllegalArgumentException builtinEx = assertThrows(IllegalArgumentException.class,
-                () -> controller.delete(10L, adminAuth, httpReq));
+                () -> controller.delete(10L, adminAuth));
         assertTrue(builtinEx.getMessage().contains("内置 admin"));
 
         SysUser dispatcherWithAlert = new SysUser();
@@ -205,7 +216,7 @@ class UserControllerTest {
         when(congestionAlertMapper.selectCount(any())).thenReturn(2L);
 
         IllegalArgumentException linkedEx = assertThrows(IllegalArgumentException.class,
-                () -> controller.delete(20L, adminAuth, httpReq));
+                () -> controller.delete(20L, adminAuth));
         assertTrue(linkedEx.getMessage().contains("停用账号而非删除"));
     }
 
@@ -217,13 +228,12 @@ class UserControllerTest {
         when(userMapper.selectById(5L)).thenReturn(user);
 
         assertThrows(IllegalArgumentException.class, () ->
-                controller.resetPassword(5L, new UserController.ResetPasswordRequest("12345"), adminAuth, httpReq));
+                controller.resetPassword(5L, new ResetPasswordRequest("12345")));
 
         when(passwordEncoder.encode("newPass123")).thenReturn("$2a$newHash");
         when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
 
-        ApiResponse<Void> resp = controller.resetPassword(
-                5L, new UserController.ResetPasswordRequest("newPass123"), adminAuth, httpReq);
+        ApiResponse<Void> resp = controller.resetPassword(5L, new ResetPasswordRequest("newPass123"));
         assertEquals(200, resp.getCode());
         assertEquals("$2a$newHash", user.getPasswordHash());
         verify(userMapper, times(1)).updateById(user);
@@ -256,10 +266,10 @@ class UserControllerTest {
             }
         };
 
-        UserController rawCachedController = new UserController(
-                userMapper, auditLogMapper, predictionTaskMapper, congestionAlertMapper,
-                passwordEncoder, recordingAuthCache, recordingAuditService);
-        UserController cachedController = wrapWithAuditAspect(rawCachedController, recordingAuditService);
+        UserService cachedService = new UserService(
+                userMapper, predictionTaskMapper, congestionAlertMapper,
+                passwordEncoder, recordingAuthCache, null);
+        UserController cachedController = wrapWithAuditAspect(new UserController(cachedService), recordingAuditService);
 
         when(httpReq.getRemoteAddr()).thenReturn("127.0.0.1");
 
@@ -272,9 +282,8 @@ class UserControllerTest {
             return 1;
         }).when(userMapper).insert(any(SysUser.class));
 
-        ApiResponse<UserController.UserVO> createResp = cachedController.create(
-                new UserController.CreateUserRequest("disp88", "secret123", "调度员88", "DISPATCHER", 1),
-                adminAuth, httpReq);
+        ApiResponse<UserVO> createResp = cachedController.create(
+                new CreateUserRequest("disp88", "secret123", "调度员88", "DISPATCHER", 1));
         assertEquals(200, createResp.getCode());
         assertEquals(List.of(88L), evictedUserIds);
         assertEquals(List.of("1|CREATE_USER|127.0.0.1"), recordedAudits);
@@ -288,24 +297,24 @@ class UserControllerTest {
         existing.setStatus(1);
         when(userMapper.selectById(88L)).thenReturn(existing);
 
-        ApiResponse<UserController.UserVO> updateResp = cachedController.update(
-                88L, new UserController.UpdateUserRequest("调度员88改", null, 0), adminAuth, httpReq);
+        ApiResponse<UserVO> updateResp = cachedController.update(
+                88L, new UpdateUserRequest("调度员88改", null, 0), adminAuth);
         assertEquals(200, updateResp.getCode());
         assertEquals(List.of(88L, 88L), evictedUserIds);
         assertEquals(List.of("1|CREATE_USER|127.0.0.1", "1|UPDATE_USER|127.0.0.1"), recordedAudits);
 
-        // 3. delete -> evicts deleted userId immediately
+        // 3. delete -> evicts deleted userId immediately & records declarative @AuditLog
         when(predictionTaskMapper.selectCount(any())).thenReturn(0L);
         when(congestionAlertMapper.selectCount(any())).thenReturn(0L);
 
-        ApiResponse<Void> deleteResp = cachedController.delete(88L, adminAuth, httpReq);
+        ApiResponse<Void> deleteResp = cachedController.delete(88L, adminAuth);
         assertEquals(200, deleteResp.getCode());
         assertEquals(List.of(88L, 88L, 88L), evictedUserIds);
         assertEquals(List.of("1|CREATE_USER|127.0.0.1", "1|UPDATE_USER|127.0.0.1", "1|DELETE_USER|127.0.0.1"), recordedAudits);
         assertEquals(List.of(
                 "新增用户 #88 disp88（角色=DISPATCHER，状态=启用）",
                 "更新用户 #88 disp88（角色=DISPATCHER，状态=停用）",
-                "删除用户 #88 disp88（角色=DISPATCHER）"
+                "删除用户 #88"
         ), recordedTargets);
         verify(auditLogMapper, never()).insert(any(SysAuditLog.class));
     }
