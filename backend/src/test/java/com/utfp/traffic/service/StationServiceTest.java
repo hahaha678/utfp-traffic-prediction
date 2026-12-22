@@ -1,7 +1,10 @@
 package com.utfp.traffic.service;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.IPage;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.controller.DashboardController;
 import com.utfp.traffic.controller.StationController;
@@ -20,6 +23,7 @@ import com.utfp.traffic.vo.PageResult;
 import com.utfp.traffic.vo.station.CsvImportResultVO;
 import com.utfp.traffic.vo.station.StationHistoryRecordVO;
 import com.utfp.traffic.vo.station.StationVO;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -61,6 +65,13 @@ class StationServiceTest {
     private RecordingAlertEventBus alertEventBus;
     private RecordingTrafficIngestService trafficIngestService;
     private StationService stationService;
+
+    @BeforeAll
+    static void initMyBatisPlusLambdaCache() {
+        TableInfoHelper.initTableInfo(
+                new MapperBuilderAssistant(new MybatisConfiguration(), ""),
+                TrafficRecord.class);
+    }
 
     @BeforeEach
     void setUp() {
