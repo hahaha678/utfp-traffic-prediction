@@ -58,6 +58,7 @@ def predict_neural_network(
     horizon_steps: int = 6,
     window_size: int = 8,
     neighbor_flows: Optional[List[float]] = None,
+    eval_steps: Optional[int] = None,
 ) -> Tuple[List[int], Dict[str, float]]:
     """
     轻量时序神经网络预测模型（滑动窗口特征 + 周期时间编码 + 可选空间邻站融合 + MLP 神经网络）
@@ -105,7 +106,10 @@ def predict_neural_network(
     y_diff = np.asarray(y_diff_list, dtype=float)
     bases = np.asarray(base_list, dtype=float)
 
-    val_size = min(12, max(4, len(X) // 5))
+    if eval_steps is not None and eval_steps > 0:
+        val_size = min(max(1, len(X) - 4), int(eval_steps))
+    else:
+        val_size = min(12, max(4, len(X) // 5))
     X_train, y_train = X[:-val_size], y_diff[:-val_size]
     X_val, y_val_true = X[-val_size:], bases[-val_size:] + y_diff[-val_size:]
     val_bases = bases[-val_size:]

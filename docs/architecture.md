@@ -7,10 +7,12 @@
 ## 1. 短时交通流量预测与离线降级
 
 - **在线模型（FastAPI `predict-service`）**：
+  - `ST_GRU`（`predict-service/models/dl_gru_model.py`）：基于 ONNX Runtime 推理的轻量级时空残差 GRU（RevIN + 2 层 GRU + 线性残差跳连，支持可选 `speed` / `occupancy` / 邻站特征），历史不足 24 步或 ONNX 不可用时自动降级至 `EWMA` / `MLP_NN` 并如实上报 `model_used`。注：随仓库附带的默认权重 `models/artifacts/st_gru.onnx` 由离线脚本基于合成双峰仿真数据训练，`st_gru_meta.json` 中的 `val_metrics` 为合成验证集指标，不代表真实卡口精度；可通过 `training/train_st_gru.py --csv` 使用真实数据重新训练导出。
   - `MLP_NN`（`predict-service/models/mlp_nn_model.py`）：基于 `scikit-learn` 的 `MLPRegressor` 实现轻量一阶残差时序神经网络，结合滑动窗口差分、短期动量、可选周期时间编码与空间邻站融合（支持等长时序对齐与同区快照压力比两种模式），并通过留出回测输出 MAE / RMSE / MAPE。
   - `EWMA`（`predict-service/models/ewma_model.py`）：双指数平滑基线模型。
   - `LSTM` 参数兼容：`/predict/short-term` 保留 `model_name="LSTM"` 作为历史接口别名，内部统一路由至 `MLP_NN` 执行并如实返回 `model_used="MLP_NN"`。
-  - `/predict/compare` 使用同一组历史数据并行执行 `MLP_NN` 与 `EWMA`，便于前端对比误差指标。
+  - `/predict/compare` 使用对齐回测窗口执行 `MLP_NN` 与 `EWMA` 双模型对比（前端当前调用此接口）；新增 `/predict/compare-models` 支持三模型（`ST_GRU` / `MLP_NN` / `EWMA`）同窗口对比并返回 `st_gru_model_used`，`/models/info` 暴露支持模型与元数据。
+  - 辅助特征清洗：库表 `avg_speed` / `occupancy` 默认值 `0.00` 按"未采集"省略，占有率超过 100 时按 100 截断，避免脏数据误导模型或触发 422 校验失败。
 - **熔断与本地降级（`PythonPredictClient`）**：
   - 后端调用预测服务受 Resilience4j `pythonPredict` 熔断器保护（连续失败触发熔断，20 秒后半开重试）。
   - 预测微服务离线或超时时，自动降级至 Java 本地实现：单模型接口降级为本地 EWMA；双模型对比接口生成本地启发式曲线（融合 Holt 趋势、短期动量、邻站均值与周期项）并与本地 EWMA 对比，两条曲线的 MAE / RMSE / MAPE 均通过历史序列真实滚动一步回测计算，前端同时显式标注「离线降级（本地启发式曲线，非 MLP）」。

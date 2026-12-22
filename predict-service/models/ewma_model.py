@@ -1,9 +1,9 @@
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 import numpy as np
 from utils.metrics import compute_metrics
 
 
-def predict_ewma(flows: List[float], horizon_steps: int = 6, alpha: float = 0.45, beta: float = 0.15) -> Tuple[List[int], Dict[str, float]]:
+def predict_ewma(flows: List[float], horizon_steps: int = 6, alpha: float = 0.45, beta: float = 0.15, eval_steps: Optional[int] = None) -> Tuple[List[int], Dict[str, float]]:
     """
     经典双指数平滑（Holt 线性趋势 EWMA）基线模型：
     - 返回未来 horizon_steps 步预测值
@@ -25,7 +25,10 @@ def predict_ewma(flows: List[float], horizon_steps: int = 6, alpha: float = 0.45
     level = float(arr[0])
     trend = float(arr[1] - arr[0])
     y_true, y_pred = [], []
-    backtest_start = 1 if len(arr) < 6 else max(4, len(arr) - 16)
+    if eval_steps is not None and eval_steps > 0:
+        backtest_start = max(1, len(arr) - int(eval_steps))
+    else:
+        backtest_start = 1 if len(arr) < 6 else max(4, len(arr) - 16)
 
     for i in range(1, len(arr)):
         one_step_hat = max(0.0, level + trend)

@@ -1,0 +1,41 @@
+{
+  "model_name": "ST_GRU",
+  "architecture": "RevIN + 2-Layer GRU(48) + Residual Linear Skip (Direct Multi-Step)",
+  "seq_len": 24,
+  "max_horizon": 24,
+  "input_dim": 6,
+  "input_features": [
+    "flow_norm",
+    "speed_norm",
+    "occ_norm",
+    "sin_tod",
+    "cos_tod",
+    "neighbor_diff_norm"
+  ],
+  "param_count": 25136,
+  "onnx_size_kb": 103.4,
+  "data_source": "synthetic_urban_bimodal_24st_10d",
+  "train_samples": 8664,
+  "val_samples": 1176,
+  "epochs": 24,
+  "val_metrics": {
+    "step_1_15min": {
+      "mae": 20.48,
+      "rmse": 26.35,
+      "mape": 2.26
+    },
+    "step_6_90min": {
+      "mae": 42.77,
+      "rmse": 57.9,
+      "mape": 4.63
+    },
+    "step_12_180min": {
+      "mae": 61.21,
+      "rmse": 84.9,
+      "mape": 6.45
+    }
+  },
+  "evaluation_note": "val_metrics computed on held-out tail of training data source; synthetic-only data does not reflect real-station accuracy",
+  "trained_at": "2026-12-22 03:32:57",
+  "train_elapsed_s": 34.69
+}

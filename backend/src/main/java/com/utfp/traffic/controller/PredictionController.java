@@ -32,6 +32,8 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/predictions")
 public class PredictionController {
+    private static final int HISTORY_QUERY_LIMIT = 192;
+
     private final RoadStationMapper stationMapper;
     private final TrafficRecordMapper recordMapper;
     private final PredictionTaskMapper taskMapper;
@@ -65,15 +67,11 @@ public class PredictionController {
                 new LambdaQueryWrapper<TrafficRecord>()
                         .eq(TrafficRecord::getStationId, station.getId())
                         .orderByDesc(TrafficRecord::getRecordTime)
-                        .last("LIMIT 96"));
+                        .last("LIMIT " + HISTORY_QUERY_LIMIT));
         if (rows.size() < 4) return ApiResponse.fail(400, "该卡口历史数据不足，请先导入流量记录");
         Collections.reverse(rows);
 
-        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-        List<Map<String, Object>> histPayload = new ArrayList<>();
-        for (TrafficRecord r : rows) {
-            histPayload.add(Map.of("time", r.getRecordTime().format(fmt), "flow", r.getFlowCount()));
-        }
+        List<Map<String, Object>> histPayload = buildHistoryPayload(rows);
 
         String modelName = req.modelName() == null ? "MLP_NN" : req.modelName();
         PythonPredictClient.PredictResult res = predictClient.predict(station.getId(), modelName, req.horizonSteps(), histPayload);
@@ -152,17 +150,13 @@ public class PredictionController {
                 new LambdaQueryWrapper<TrafficRecord>()
                         .eq(TrafficRecord::getStationId, station.getId())
                         .orderByDesc(TrafficRecord::getRecordTime)
-                        .last("LIMIT 96"));
+                        .last("LIMIT " + HISTORY_QUERY_LIMIT));
         if (rows.size() < 4) return ApiResponse.fail(400, "该卡口历史数据不足，请先导入流量记录");
         Collections.reverse(rows);
 
-        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-        List<Map<String, Object>> histPayload = new ArrayList<>();
-        for (TrafficRecord r : rows) {
-            histPayload.add(Map.of("time", r.getRecordTime().format(fmt), "flow", r.getFlowCount()));
-        }
+        List<Map<String, Object>> histPayload = buildHistoryPayload(rows);
 
-        // 查询同区域其他活跃卡口的最新流量作为空间邻域特征
+        // 批量查询同区域其他活跃卡口的最新流量作为空间邻域特征（避免逐站 N+1 查询）
         List<Double> neighborFlows = new ArrayList<>();
         if (station.getDistrict() != null && !station.getDistrict().isBlank()) {
             List<RoadStation> siblings = stationMapper.selectList(
@@ -170,14 +164,22 @@ public class PredictionController {
                             .eq(RoadStation::getStatus, 1)
                             .eq(RoadStation::getDistrict, station.getDistrict())
                             .ne(RoadStation::getId, station.getId()));
-            for (RoadStation sib : siblings) {
-                TrafficRecord latest = recordMapper.selectOne(
-                        new LambdaQueryWrapper<TrafficRecord>()
-                                .eq(TrafficRecord::getStationId, sib.getId())
-                                .orderByDesc(TrafficRecord::getRecordTime)
-                                .last("LIMIT 1"));
-                if (latest != null && latest.getFlowCount() != null) {
-                    neighborFlows.add(latest.getFlowCount().doubleValue());
+            if (siblings != null && !siblings.isEmpty()) {
+                Set<Long> siblingIds = new HashSet<>();
+                for (RoadStation sib : siblings) {
+                    if (sib.getId() != null) {
+                        siblingIds.add(sib.getId());
+                    }
+                }
+                List<TrafficRecord> latestAll = recordMapper.selectLatestForEnabledStations();
+                if (latestAll != null) {
+                    for (TrafficRecord latest : latestAll) {
+                        if (latest != null
+                                && siblingIds.contains(latest.getStationId())
+                                && latest.getFlowCount() != null) {
+                            neighborFlows.add(latest.getFlowCount().doubleValue());
+                        }
+                    }
                 }
             }
         }
@@ -260,6 +262,29 @@ public class PredictionController {
         data.put("existingAlertTime", existingAlertTime);
         data.put("fallback", res.fallback());
         return ApiResponse.ok(data);
+    }
+
+    /**
+     * 组装发往 Python 预测服务的历史序列。
+     * avg_speed / occupancy 在库表中默认值为 0.00，0 或负值视为"未采集"而非真实拥堵，直接省略字段；
+     * 占有率截断到 [0, 100]，避免个别脏数据触发 Python 端 422 导致整批请求降级。
+     */
+    static List<Map<String, Object>> buildHistoryPayload(List<TrafficRecord> rows) {
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        List<Map<String, Object>> histPayload = new ArrayList<>(rows.size());
+        for (TrafficRecord r : rows) {
+            Map<String, Object> point = new LinkedHashMap<>();
+            point.put("time", r.getRecordTime().format(fmt));
+            point.put("flow", r.getFlowCount());
+            if (r.getAvgSpeed() != null && r.getAvgSpeed().doubleValue() > 0) {
+                point.put("speed", r.getAvgSpeed().doubleValue());
+            }
+            if (r.getOccupancy() != null && r.getOccupancy().doubleValue() > 0) {
+                point.put("occupancy", Math.min(100.0, r.getOccupancy().doubleValue()));
+            }
+            histPayload.add(point);
+        }
+        return histPayload;
     }
 
     /**

@@ -39,7 +39,7 @@ UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量
 | 模块 | 业务功能 | 适用角色 |
 |------|----------|----------|
 | 交通态势大屏 | 近 24 小时 KPI 汇总、济南主城区离线地图卡口态势、各区拥堵指数排名；路况变化时实时推送原地刷新 | 全部 |
-| 短时流量预测 | 支持 `MLP_NN` 与 `EWMA` 两种模型（单模型接口保留 `LSTM` 参数别名向后兼容，实际由 `MLP_NN` 执行），预测未来 1~24 步（每步 15 分钟），支持双模型同屏对比、MAE / RMSE / MAPE 误差评估及相邻卡口空间融合 | 全部 |
+| 短时流量预测 | 支持 `ST_GRU`（ONNX 轻量时空残差 GRU，默认权重基于合成双峰数据训练）、`MLP_NN` 与 `EWMA` 三种模型（单模型接口保留 `LSTM` 参数别名向后兼容，实际由 `MLP_NN` 执行），预测未来 1~24 步（每步 15 分钟），支持双模型同屏对比、MAE / RMSE / MAPE 误差评估及相邻卡口空间融合 | 全部 |
 | 拥堵预警与 AI 调度 | 预警工单检索、派单、处置闭环与并发防覆盖；集成 DeepSeek AI 调度助手以流式输出疏导方案，支持多轮追问并实时查询卡口与预警数据 | 全部 |
 | 卡口与数据管理 | 卡口增删改查、24 小时历史流量曲线、CSV 模板下载与批量导入（逐行校验与去重入库） | 查询：全部；编辑：ADMIN |
 | 批量流量上报网关 | 面向卡口/采集网关的高并发异步批量流量上报接口（`POST /api/v1/ingest/traffic`）及队列状态观测 | 上报：ADMIN；观测：全部 |
@@ -272,8 +272,9 @@ utfp-traffic-prediction/
 ├── scripts/               # PeMS08 转换脚本（convert_pems.py）、高并发压测脚本（benchmark_concurrency.py）
 ├── docs/                  # 工程架构文档（architecture.md）、模拟引擎、压测报告、设计阶段文档
 ├── predict-service/       # Python FastAPI 预测微服务（含 Dockerfile）
-│   ├── main.py            #   入口：/health、/predict/short-term、/predict/compare（含 X-Trace-Id 中间件）
-│   ├── models/            #   MLP 残差时序神经网络（mlp_nn_model.py）、EWMA 双指数平滑（ewma_model.py）
+│   ├── main.py            #   入口：/health、/models/info、/predict/short-term、/predict/compare、/predict/compare-models（含 X-Trace-Id 中间件）
+│   ├── models/            #   ONNX 时空残差 GRU（dl_gru_model.py + artifacts/）、MLP 残差时序神经网络（mlp_nn_model.py）、EWMA 双指数平滑（ewma_model.py）
+│   ├── training/          #   ST_GRU 离线 PyTorch 训练与 ONNX 导出脚本（train_st_gru.py，不进入线上镜像）
 │   ├── utils/             #   MAE / RMSE / MAPE 指标
 │   └── tests/             #   单元测试
 ├── backend/               # Spring Boot 业务后端（含多阶段 Dockerfile）
@@ -321,7 +322,7 @@ utfp-traffic-prediction/
 
 | 模块 | 核心实现与工程设计 | 验证数据与专项文档 |
 |------|--------------------|-------------------|
-| 短时预测与降级 | `MLP_NN`（`sklearn` `MLPRegressor` 一阶残差时序 + 空间邻站融合）与 `EWMA` 双模型对比；单模型接口保留 `LSTM` 入参别名并统一返回 `MLP_NN`；服务离线时熔断降级至 Java 本地启发式曲线（真实滚动一步回测）并在界面显式标注非 MLP | 详见 [docs/architecture.md](docs/architecture.md#1-短时交通流量预测与离线降级) |
+| 短时预测与降级 | `ST_GRU`（ONNX Runtime 推理，不足 24 步或不可用时自动降级并如实上报；默认权重基于合成数据训练）、`MLP_NN`（`sklearn` `MLPRegressor` 一阶残差时序 + 空间邻站融合）与 `EWMA`；单模型接口保留 `LSTM` 入参别名并统一返回 `MLP_NN`；服务离线时熔断降级至 Java 本地启发式曲线（真实滚动一步回测）并在界面显式标注非 MLP | 详见 [docs/architecture.md](docs/architecture.md#1-短时交通流量预测与离线降级) |
 | AI 调度助手 | 基于 Spring AI 1.0 `ChatClient` + `@Tool` 实时查库 + 独立 `aiSseExecutor` SSE 推流；Resilience4j 负责熔断与 12 次/分限流，异常或未配置 Key 时降级至本地专家规则引擎 | 详见 [docs/architecture.md](docs/architecture.md#2-ai-调度助手与降级策略) |
 | 高并发读链路 | `uk_station_time` 索引 `O(1)` 聚合 SQL + 两级缓存（SingleFlight 防击穿、`evictEpoch` 防脏回写、±20% TTL 抖动防雪崩、Redis 故障秒级降级 Caffeine）+ 99%+ 零查库 JWT 状态缓存 | **本地单机 `CAFFEINE_FALLBACK`（无 Redis）模式实测**：100 并发冷读大屏 `413.76 → 2033.02 QPS`（4.91x），P95 降 81.2%，回源 `100 → 1`；见 [压测报告](docs/benchmark_v1.6_report.md) |
 | 高并发写与一致 | 4 组有界线程池舱壁隔离；`Semaphore(5000)` 整批原子背压 + 单写者 500ms/200 条去重排序攒批 Upsert；工单 `version` 乐观锁 CAS（冲突返 `409`）、`@Idempotent` 幂等防重与 `@RateLimit`（429 + `Retry-After`） | **本地单机 `CAFFEINE_FALLBACK`（无 Redis）模式实测**：突发受理吞吐（50×40 条）`46,963 条/s`、端到端落库 `3,243 条/s`、20 并发处置严格 `1×200 + 19×409`；见 [压测报告](docs/benchmark_v1.6_report.md) |
@@ -366,10 +367,10 @@ python scripts/convert_pems.py --input pems08.csv --output utfp_import.csv --sta
 **Linux / macOS（`bash`）**：
 
 ```bash
-# 后端单元测试（97 项：TraceId/MDC/AOP审计/Prometheus指标/SingleFlight/乐观锁/限流/幂等/异步削峰/降级真实回测/模拟引擎等）
+# 后端单元测试（104 项：TraceId/MDC/全局异常处理/AOP审计/Prometheus指标/SingleFlight/乐观锁/限流/幂等/异步削峰/降级真实回测/辅助特征清洗/模拟引擎等）
 (cd backend && mvn test)
 
-# 预测服务单元测试（12 项：含 LSTM 别名返回 MLP_NN 与 X-Trace-Id CRLF 清洗校验）
+# 预测服务单元测试（18 项：含 ST_GRU ONNX 推理与降级上报、零值/越界特征清洗、LSTM 别名返回 MLP_NN、X-Trace-Id CRLF 清洗校验）
 (cd predict-service && ./.venv/bin/python -m unittest discover -s tests -v)
 
 # 前端生产构建检查
@@ -382,10 +383,10 @@ python3 scripts/benchmark_concurrency.py --mode full
 **Windows（PowerShell）**：
 
 ```powershell
-# 后端单元测试（97 项）
+# 后端单元测试（104 项）
 Push-Location backend; mvn test; Pop-Location
 
-# 预测服务单元测试（12 项）
+# 预测服务单元测试（18 项）
 Push-Location predict-service; .\.venv\Scripts\python.exe -m unittest discover -s tests -v; Pop-Location
 
 # 前端生产构建检查
@@ -492,6 +493,6 @@ lsof -i :8080
 
 ### 协议与第三方数据声明
 
-- **项目声明**：本项目为软件工程学习与课程实战项目，**暂未声明开源协议（All Rights Reserved）**，仅供学习、研究与课程评审参考。
+- **项目声明**：本项目为软件项目开发实战的课程设计项目，**暂未声明开源协议（All Rights Reserved）**，仅供学习、研究与课程评审参考。
 - **地图地理数据**：[frontend/src/assets/geo/jinan.json](frontend/src/assets/geo/jinan.json) 济南主城区行政区划 GeoJSON 数据来源于**高德地图开放平台 / DataV GeoAtlas**，仅供本地学习与界面演示使用，不随本项目代码对外授权。
 - **交通数据集致谢**：PeMS08 数据来自美国加州交通局 Caltrans Performance Measurement System（PeMS，https://pems.dot.ca.gov/），整理后的基准版本由 Guo et al. 在 *Attention Based Spatial-Temporal Graph Convolutional Networks for Traffic Flow Forecasting*（AAAI 2019）中发布。系统内置的济南卡口流量种子数据为演示用的模拟数据。

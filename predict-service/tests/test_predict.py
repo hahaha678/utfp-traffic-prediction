@@ -370,5 +370,109 @@ class PredictServiceTest(unittest.TestCase):
         self.assertIn(f"[trace={trace_id2}]", "\n".join(captured2.output))
 
 
+
+    def test_short_term_st_gru_onnx_inference(self) -> None:
+        history = _make_history(count=48, step_minutes=15)
+        for pt in history:
+            pt["speed"] = 32.5
+            pt["occupancy"] = 48.0
+        status, body, _ = _asgi_request(
+            "POST",
+            "/predict/short-term",
+            {
+                "station_id": 2,
+                "model_name": "ST_GRU",
+                "horizon_steps": 8,
+                "history": history,
+                "neighbor_flows": [1100.0, 1180.0],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["station_id"], 2)
+        self.assertEqual(body["model_used"], "ST_GRU")
+        self._assert_series_valid(body["predicted_series"], 8)
+        self._assert_metrics_valid(body["metrics"])
+        self.assertLess(body["elapsed_ms"], 1000)
+
+    def test_short_term_st_gru_short_history_reports_actual_fallback(self) -> None:
+        history = _make_history(count=20, step_minutes=15)
+        status, body, _ = _asgi_request(
+            "POST",
+            "/predict/short-term",
+            {"station_id": 4, "model_name": "ST_GRU", "horizon_steps": 6, "history": history},
+        )
+        self.assertEqual(status, 200)
+        # 不足 24 步输入窗口时降级为 EWMA，必须如实上报，不能冒充 ST_GRU
+        self.assertEqual(body["model_used"], "EWMA")
+        self._assert_series_valid(body["predicted_series"], 6)
+
+    def test_short_term_st_gru_treats_zero_speed_occupancy_as_missing(self) -> None:
+        base_history = _make_history(count=48, step_minutes=15)
+        zero_history = [dict(pt, speed=0.0, occupancy=0.0) for pt in base_history]
+
+        def _run(history: List[Dict[str, Any]]) -> Dict[str, Any]:
+            status, body, _ = _asgi_request(
+                "POST",
+                "/predict/short-term",
+                {"station_id": 5, "model_name": "ST_GRU", "horizon_steps": 6, "history": history},
+            )
+            self.assertEqual(status, 200)
+            return body
+
+        plain = _run(base_history)
+        zeroed = _run(zero_history)
+        # 库表默认 0.00 代表"未采集"，结果应与不传 speed/occupancy 完全一致
+        self.assertEqual(plain["predicted_series"], zeroed["predicted_series"])
+        self.assertEqual(plain["metrics"], zeroed["metrics"])
+
+    def test_history_point_accepts_out_of_range_occupancy(self) -> None:
+        history = [dict(pt, speed=30.0, occupancy=180.0) for pt in _make_history(count=36)]
+        status, body, _ = _asgi_request(
+            "POST",
+            "/predict/compare",
+            {"station_id": 6, "horizon_steps": 6, "history": history},
+        )
+        # 个别脏数据不能让整批对比请求 422 而被后端静默降级
+        self.assertEqual(status, 200)
+        self._assert_series_valid(body["mlp_nn"]["predicted_series"], 6)
+
+    def test_compare_models_three_tier_aligned(self) -> None:
+        history = _make_history(count=48, step_minutes=15)
+        status, body, _ = _asgi_request(
+            "POST",
+            "/predict/compare-models",
+            {
+                "station_id": 3,
+                "horizon_steps": 6,
+                "history": history,
+                "neighbor_flows": [950.0, 1020.0],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            set(body.keys()),
+            {"station_id", "st_gru", "st_gru_model_used", "mlp_nn", "ewma", "dl_model_ready", "elapsed_ms"},
+        )
+        self.assertTrue(body["dl_model_ready"])
+        self.assertEqual(body["st_gru_model_used"], "ST_GRU")
+        for key in ("st_gru", "mlp_nn", "ewma"):
+            self._assert_series_valid(body[key]["predicted_series"], 6)
+            self._assert_metrics_valid(body[key]["metrics"])
+        self.assertEqual(
+            [p["time"] for p in body["st_gru"]["predicted_series"]],
+            [p["time"] for p in body["ewma"]["predicted_series"]],
+        )
+
+    def test_health_and_models_info_report_dl_ready(self) -> None:
+        status_h, body_h, _ = _asgi_request("GET", "/health")
+        self.assertEqual(status_h, 200)
+        self.assertTrue(body_h.get("dl_model_ready"))
+
+        status_m, body_m, _ = _asgi_request("GET", "/models/info")
+        self.assertEqual(status_m, 200)
+        self.assertTrue(body_m.get("dl_model_ready"))
+        self.assertIn("ST_GRU", body_m.get("supported_models", []))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

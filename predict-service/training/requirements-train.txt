@@ -1,0 +1,4 @@
+# 仅离线训练 / 导出 ONNX 时需要；线上 predict-service 只依赖 onnxruntime，不需要安装本文件
+numpy>=1.26.0
+torch>=2.2.0
+onnx>=1.16.0
