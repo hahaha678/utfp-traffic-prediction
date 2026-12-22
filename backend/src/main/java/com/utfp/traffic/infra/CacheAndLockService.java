@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.connection.RedisStreamCommands;
 import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.Cursor;
@@ -47,6 +48,7 @@ public class CacheAndLockService {
     private static final long REDIS_HEALTHY_CACHE_MS = 10_000L;
     private static final long REDIS_RETRY_COOLDOWN_MS = 15_000L;
     private static final long SINGLE_FLIGHT_TIMEOUT_SECONDS = 5L;
+    public static final long DEFAULT_STREAM_MAX_LEN = 10_000L;
     private static final DefaultRedisScript<Long> UNLOCK_LUA_SCRIPT;
 
     static {
@@ -456,9 +458,22 @@ public class CacheAndLockService {
     }
 
     public String appendStream(String streamKey, Map<String, String> fields) {
+        return appendStream(streamKey, fields, DEFAULT_STREAM_MAX_LEN);
+    }
+
+    public String appendStream(String streamKey, Map<String, String> fields, long maxLen) {
+        if (streamKey == null || streamKey.isBlank() || fields == null || fields.isEmpty()) {
+            return null;
+        }
         if (isRedisAvailable()) {
             try {
-                RecordId id = redisTemplate.opsForStream().add(StreamRecords.string(fields).withStreamKey(streamKey));
+                long effectiveMaxLen = maxLen > 0L ? maxLen : DEFAULT_STREAM_MAX_LEN;
+                RedisStreamCommands.XAddOptions options = RedisStreamCommands.XAddOptions
+                        .maxlen(effectiveMaxLen)
+                        .approximateTrimming(true);
+                RecordId id = redisTemplate.opsForStream().add(
+                        StreamRecords.string(fields).withStreamKey(streamKey),
+                        options);
                 return id != null ? id.getValue() : null;
             } catch (Exception ex) {
                 markRedisDown(ex);

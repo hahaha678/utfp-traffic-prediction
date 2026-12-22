@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 异步预警事件总线：
- * 1. Redis 在线时通过 Redis Stream (utfp:stream:alerts) 持久化事件流；
+ * 1. Redis 在线时通过 Redis Stream (utfp:stream:alerts, MAXLEN ~ 10000) 持久化事件流；
  * 2. 通过 WebSocket STOMP (/topic/alerts) 实时推送到所有在线浏览器大屏与预警页面；
  * 3. 使用独立受管线程池 alertEventExecutor 隔离广播任务，避免占用 ForkJoinPool.commonPool。
  */
@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class AlertEventBus {
     private static final Logger log = LoggerFactory.getLogger(AlertEventBus.class);
     public static final String STREAM_KEY = "utfp:stream:alerts";
+    public static final long STREAM_MAX_LEN = CacheAndLockService.DEFAULT_STREAM_MAX_LEN;
     public static final String WS_TOPIC = "/topic/alerts";
 
     private final CacheAndLockService cacheAndLockService;
@@ -60,7 +61,7 @@ public class AlertEventBus {
                     streamFields.put("message", message == null ? "" : message);
                     streamFields.put("timestamp", now);
 
-                    String streamRecordId = cacheAndLockService.appendStream(STREAM_KEY, streamFields);
+                    String streamRecordId = cacheAndLockService.appendStream(STREAM_KEY, streamFields, STREAM_MAX_LEN);
 
                     Map<String, Object> wsPayload = new LinkedHashMap<>();
                     wsPayload.put("eventType", eventType);
