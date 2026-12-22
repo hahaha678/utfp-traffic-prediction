@@ -1,9 +1,10 @@
 package com.utfp.traffic.config;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.security.JwtAuthFilter;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
-import org.slf4j.MDC;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.Customizer;
@@ -25,9 +26,11 @@ import java.util.List;
 @EnableMethodSecurity
 public class SecurityConfig {
     private final JwtAuthFilter jwtAuthFilter;
+    private final ObjectMapper objectMapper;
 
-    public SecurityConfig(JwtAuthFilter jwtAuthFilter) {
+    public SecurityConfig(JwtAuthFilter jwtAuthFilter, ObjectMapper objectMapper) {
         this.jwtAuthFilter = jwtAuthFilter;
+        this.objectMapper = objectMapper;
     }
 
     @Bean
@@ -89,25 +92,6 @@ public class SecurityConfig {
     private void writeErrorJson(HttpServletResponse resp, int status, String message) throws IOException {
         resp.setStatus(status);
         resp.setContentType("application/json;charset=UTF-8");
-        String traceId = MDC.get("traceId");
-        StringBuilder sb = new StringBuilder(128);
-        sb.append("{\"code\":").append(status)
-                .append(",\"message\":\"").append(escapeJson(message))
-                .append("\",\"data\":null");
-        if (traceId != null && !traceId.isBlank()) {
-            sb.append(",\"traceId\":\"").append(escapeJson(traceId)).append('"');
-        }
-        sb.append('}');
-        resp.getWriter().write(sb.toString());
-    }
-
-    private String escapeJson(String value) {
-        if (value == null) {
-            return "";
-        }
-        return value.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\r", "")
-                .replace("\n", "");
+        resp.getWriter().write(objectMapper.writeValueAsString(ApiResponse.fail(status, message)));
     }
 }

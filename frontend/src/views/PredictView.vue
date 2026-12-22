@@ -25,51 +25,62 @@
         </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="loading" @click="runCompare">
-            开始双模型时空对比预测
+            开始三模型时空对比预测
           </el-button>
         </el-form-item>
       </el-form>
     </el-card>
 
     <el-row :gutter="16" style="margin-bottom: 16px">
-      <el-col :xs="24" :lg="16">
+      <el-col :xs="24" :lg="14">
         <el-card shadow="never">
           <template #header>
             <div class="between">
               <strong>
-                {{ result?.stationName ? `${result.stationName} — ` : '' }}历史实测与双模型短时流量预测对比
+                {{ result?.stationName ? `${result.stationName} — ` : '' }}历史实测与三模型短时流量预测对比
               </strong>
-              <div class="header-tags">
-                <el-tag v-if="result?.fallback" size="small" type="warning" effect="light">
-                  离线降级（本地启发式曲线，非 MLP）
+              <div v-if="runtimeState" class="header-tags">
+                <el-tag size="small" :type="runtimeState.tagType" effect="light">
+                  {{ runtimeState.tagText }}
                 </el-tag>
-                <el-tag v-else-if="result" size="small" type="success" effect="light">
-                  Python 时空服务在线
+                <el-tag size="small" :type="modelTagType(primaryModelName)" effect="plain">
+                  主模型：{{ primaryModelName }}
                 </el-tag>
               </div>
             </div>
           </template>
+
+          <el-alert
+            v-if="runtimeState"
+            :title="runtimeState.bannerTitle"
+            :description="runtimeState.bannerDesc"
+            :type="runtimeState.alertType"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+          />
+
           <div v-show="result" ref="chartRef" style="height: 360px; width: 100%"></div>
           <el-empty
             v-if="!result"
             style="height: 360px"
-            description="请选择监测卡口与预测步长，点击上方「开始双模型时空对比预测」发起查询"
+            description="请选择监测卡口与预测步长，点击上方「开始三模型时空对比预测」发起查询"
           />
         </el-card>
       </el-col>
 
-      <el-col :xs="24" :lg="8">
+      <el-col :xs="24" :lg="10">
         <el-card shadow="never" style="height: 100%">
           <template #header>
             <div class="between">
-              <strong>双模型误差指标对比</strong>
+              <strong>三模型误差指标对比</strong>
               <span class="header-sub">越低越优</span>
             </div>
           </template>
 
           <div v-if="result">
             <el-table :data="metricsRows" border size="small" style="width: 100%">
-              <el-table-column label="指标" min-width="112">
+              <el-table-column label="指标" min-width="92">
                 <template #default="{ row }">
                   <div class="metric-label-cell">
                     <span>{{ row.label }}</span>
@@ -79,38 +90,45 @@
                   </div>
                 </template>
               </el-table-column>
-              <el-table-column :label="result?.fallback ? '启发式降级' : 'MLP_NN'" align="right" min-width="92">
+              <el-table-column :label="stGruColumnLabel" align="right" min-width="92">
                 <template #default="{ row }">
-                  <span :class="{ 'best-val': row.winner === 'MLP_NN' }">
-                    {{ row.mlp }}{{ row.unit }}
+                  <span :class="{ 'best-val': row.bestKeys.includes('ST_GRU') }">
+                    {{ row.stGru }}{{ row.stGru !== '-' ? row.unit : '' }}
                   </span>
                 </template>
               </el-table-column>
-              <el-table-column label="EWMA" align="right" min-width="86">
+              <el-table-column :label="result?.fallback ? '启发式降级' : 'MLP_NN'" align="right" min-width="88">
                 <template #default="{ row }">
-                  <span :class="{ 'best-val': row.winner === 'EWMA' }">
-                    {{ row.ewma }}{{ row.unit }}
+                  <span :class="{ 'best-val': row.bestKeys.includes('MLP_NN') }">
+                    {{ row.mlp }}{{ row.mlp !== '-' ? row.unit : '' }}
                   </span>
                 </template>
               </el-table-column>
-              <el-table-column label="更优" align="center" width="76">
+              <el-table-column label="EWMA" align="right" min-width="80">
+                <template #default="{ row }">
+                  <span :class="{ 'best-val': row.bestKeys.includes('EWMA') }">
+                    {{ row.ewma }}{{ row.ewma !== '-' ? row.unit : '' }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="最优" align="center" width="84">
                 <template #default="{ row }">
                   <el-tag
-                    v-if="row.winner !== 'TIE'"
+                    v-if="row.winner !== 'TIE' && row.winner !== 'NONE'"
                     size="small"
-                    :type="row.winner === 'MLP_NN' ? 'primary' : 'warning'"
+                    :type="winnerTagType(row.winner)"
                     effect="light"
                   >
-                    {{ row.winner === 'MLP_NN' ? (result?.fallback ? '启发式' : 'MLP') : 'EWMA' }}
+                    {{ winnerTagLabel(row.winner) }}
                   </el-tag>
-                  <span v-else class="tie-text">持平</span>
+                  <span v-else class="tie-text">{{ row.winner === 'TIE' ? '持平' : '-' }}</span>
                 </template>
               </el-table-column>
             </el-table>
 
             <div class="peak-box">
               <div class="m-item">
-                <span>{{ result?.fallback ? '预测峰值流量 (启发式降级)' : '预测峰值流量 (MLP_NN)' }}</span>
+                <span>预测峰值流量 ({{ primaryModelName }})</span>
                 <b>{{ result.peakFlow }} 辆/h</b>
               </div>
               <div class="m-item">
@@ -173,7 +191,7 @@
               </el-button>
             </div>
           </div>
-          <el-empty v-else description="点击“开始双模型时空对比预测”查看评估指标" />
+          <el-empty v-else description="点击“开始三模型时空对比预测”查看评估指标" />
         </el-card>
       </el-col>
     </el-row>
@@ -262,46 +280,162 @@ const stationMap = computed(() => {
   return m
 })
 
+const isStGruActual = computed(() => {
+  if (!result.value || result.value.fallback) return false
+  return String(result.value.stGruModelUsed || '').toUpperCase() === 'ST_GRU'
+})
+
+const primaryModelName = computed(() => {
+  if (!result.value) return '-'
+  if (result.value.modelName) return result.value.modelName
+  if (result.value.fallback) return 'MLP_NN_FALLBACK'
+  return isStGruActual.value ? 'ST_GRU' : 'MLP_NN'
+})
+
+const stGruColumnLabel = computed(() => {
+  if (!result.value) return 'ST_GRU'
+  if (result.value.fallback) return 'ST_GRU(降级)'
+  if (!isStGruActual.value) return 'ST_GRU(回退)'
+  return 'ST_GRU'
+})
+
+const runtimeState = computed(() => {
+  if (!result.value) return null
+  if (result.value.fallback) {
+    const used = result.value.stGruModelUsed || 'MLP_NN_FALLBACK'
+    return {
+      mode: 'OFFLINE_FALLBACK',
+      tagType: 'warning',
+      tagText: '离线降级（本地启发式曲线）',
+      alertType: 'warning',
+      bannerTitle: '当前处于离线降级模式（本地启发式曲线，非 ONNX / MLP 推理）',
+      bannerDesc: `Python 时空预测微服务暂不可达，已切换至 Java 本地启发式降级（主模型：${primaryModelName.value}，ST_GRU 槽位降级标识：${used}）。`
+    }
+  }
+  if (isStGruActual.value) {
+    return {
+      mode: 'ONLINE_ST_GRU',
+      tagType: 'success',
+      tagText: 'Python 在线 · ST_GRU 深度学习就绪',
+      alertType: 'success',
+      bannerTitle: 'Python 时空服务在线 · ST_GRU 深度学习模型就绪运行',
+      bannerDesc: 'ONNX 时空图卷积循环网络（ST_GRU）已正常推理并作为主模型，同屏叠加轻量神经网络（MLP_NN）与指数平滑基线（EWMA）进行三模型对比。'
+    }
+  }
+  const fallbackTarget = result.value.stGruModelUsed || 'MLP_NN'
+  const reason =
+    result.value.dlModelReady === false
+      ? 'ONNX 深度学习模型尚未就绪'
+      : result.value.dlModelReady === true
+        ? '该卡口历史时间步不足'
+        : '深度学习模型未就绪或历史步数不足'
+  return {
+    mode: 'ONLINE_ST_GRU_FALLBACK',
+    tagType: 'warning',
+    tagText: `Python 在线 · ST_GRU 回退至 ${fallbackTarget}`,
+    alertType: 'info',
+    bannerTitle: `Python 时空服务在线 · ST_GRU 槽位已自动回退至 ${fallbackTarget}`,
+    bannerDesc: `因${reason}，ST_GRU 对比槽位内部回退至 ${fallbackTarget} 输出，当前主模型峰值与预警口径按 ${primaryModelName.value} 计算。`
+  }
+})
+
+function parseMetricNum(v) {
+  if (v === null || v === undefined || v === '') return Number.NaN
+  const n = Number(v)
+  return Number.isFinite(n) ? n : Number.NaN
+}
+
 const metricsRows = computed(() => {
   if (!result.value) return []
-  const m1 = result.value.mlpNn?.metrics || {}
-  const m2 = result.value.ewma?.metrics || {}
-  const compare = (a, b) => {
-    const na = Number(a)
-    const nb = Number(b)
-    if (Number.isNaN(na) || Number.isNaN(nb) || Math.abs(na - nb) < 1e-6) return 'TIE'
-    return na < nb ? 'MLP_NN' : 'EWMA'
+  const mStGru = result.value.stGru?.metrics || {}
+  const mMlp = result.value.mlpNn?.metrics || {}
+  const mEwma = result.value.ewma?.metrics || {}
+  const stGruIsReal = isStGruActual.value
+
+  const evaluate = (stVal, mlpVal, ewmaVal) => {
+    const allCandidates = [
+      { key: 'ST_GRU', val: parseMetricNum(stVal) },
+      { key: 'MLP_NN', val: parseMetricNum(mlpVal) },
+      { key: 'EWMA', val: parseMetricNum(ewmaVal) }
+    ].filter((c) => !Number.isNaN(c.val))
+
+    if (!allCandidates.length) {
+      return { bestKeys: [], winner: 'NONE' }
+    }
+
+    const minVal = Math.min(...allCandidates.map((c) => c.val))
+    const bestKeys = allCandidates
+      .filter((c) => Math.abs(c.val - minVal) < 1e-6)
+      .map((c) => c.key)
+
+    // 当 ST_GRU 处于回退或离线降级状态时，避免把复用的回退槽位误判为独立胜出模型
+    const effectiveBest = stGruIsReal
+      ? bestKeys
+      : bestKeys.filter((k) => k !== 'ST_GRU')
+
+    const winnerPool = effectiveBest.length ? effectiveBest : bestKeys
+    const winner = winnerPool.length === 1 ? winnerPool[0] : 'TIE'
+    return { bestKeys, winner }
   }
-  return [
+
+  const rows = [
     {
       label: 'MAE',
       tip: '平均绝对误差（Mean Absolute Error）：预测值与实测值绝对偏差的平均值，单位为辆/h，数值越小说明平均偏差越小。',
-      mlp: formatMetric(m1.mae),
-      ewma: formatMetric(m2.mae),
-      unit: '',
-      winner: compare(m1.mae, m2.mae)
+      stGruRaw: mStGru.mae,
+      mlpRaw: mMlp.mae,
+      ewmaRaw: mEwma.mae,
+      unit: ''
     },
     {
       label: 'RMSE',
       tip: '均方根误差（Root Mean Square Error）：对大误差更敏感的平方平均开方指标，单位为辆/h，能突出高峰突变时的稳定性。',
-      mlp: formatMetric(m1.rmse),
-      ewma: formatMetric(m2.rmse),
-      unit: '',
-      winner: compare(m1.rmse, m2.rmse)
+      stGruRaw: mStGru.rmse,
+      mlpRaw: mMlp.rmse,
+      ewmaRaw: mEwma.rmse,
+      unit: ''
     },
     {
       label: 'MAPE',
       tip: '平均绝对百分比误差（Mean Absolute Percentage Error）：误差相对于实测流量的百分比，便于跨卡口横向对比精度。',
-      mlp: formatMetric(m1.mape),
-      ewma: formatMetric(m2.mape),
-      unit: '%',
-      winner: compare(m1.mape, m2.mape)
+      stGruRaw: mStGru.mape,
+      mlpRaw: mMlp.mape,
+      ewmaRaw: mEwma.mape,
+      unit: '%'
     }
   ]
+
+  return rows.map((r) => {
+    const { bestKeys, winner } = evaluate(r.stGruRaw, r.mlpRaw, r.ewmaRaw)
+    return {
+      label: r.label,
+      tip: r.tip,
+      stGru: formatMetric(r.stGruRaw),
+      mlp: formatMetric(r.mlpRaw),
+      ewma: formatMetric(r.ewmaRaw),
+      unit: r.unit,
+      bestKeys,
+      winner
+    }
+  })
 })
 
+function winnerTagType(winner) {
+  if (winner === 'ST_GRU') return 'success'
+  if (winner === 'MLP_NN') return 'primary'
+  if (winner === 'EWMA') return 'warning'
+  return 'info'
+}
+
+function winnerTagLabel(winner) {
+  if (winner === 'ST_GRU') return 'ST_GRU'
+  if (winner === 'MLP_NN') return result.value?.fallback ? '启发式' : 'MLP_NN'
+  if (winner === 'EWMA') return 'EWMA'
+  return '持平'
+}
+
 function formatMetric(v) {
-  if (v === null || v === undefined || Number.isNaN(Number(v))) return '-'
+  if (v === null || v === undefined || v === '' || Number.isNaN(Number(v))) return '-'
   return Number(v).toFixed(2)
 }
 
@@ -313,8 +447,9 @@ function formatTime(val) {
 function modelTagType(name) {
   const n = String(name || '').toUpperCase()
   if (n.includes('FALLBACK')) return 'warning'
+  if (n.includes('ST_GRU') || n.includes('GRU')) return 'success'
   if (n.includes('MLP')) return 'primary'
-  if (n.includes('EWMA')) return 'success'
+  if (n.includes('EWMA')) return 'info'
   return 'info'
 }
 
@@ -349,11 +484,15 @@ async function runCompare() {
     await nextTick()
     renderChart(data)
     if (data.fallback) {
-      ElMessage.warning('Python 预测服务离线，已降级为本地对比预测')
+      ElMessage.warning('Python 预测服务离线，已降级为本地对比预测（启发式曲线）')
+    } else if (String(data.stGruModelUsed || '').toUpperCase() !== 'ST_GRU') {
+      const target = data.stGruModelUsed || 'MLP_NN'
+      const alertSuffix = data.alertId ? `，已生成前瞻预警 #${data.alertId}` : ''
+      ElMessage.info(`三模型对比预测完成（ST_GRU 回退至 ${target}${alertSuffix}）`)
     } else if (data.alertId) {
-      ElMessage.success(`双模型对比预测完成，已生成前瞻预警 #${data.alertId}`)
+      ElMessage.success(`三模型对比预测完成（ST_GRU 主模型），已生成前瞻预警 #${data.alertId}`)
     } else {
-      ElMessage.success('双模型对比预测完成')
+      ElMessage.success('三模型对比预测完成（ST_GRU 深度学习主模型）')
     }
     await loadHistory()
 
@@ -417,13 +556,16 @@ function renderChart(data) {
   if (!chartRef.value) return
   if (!chart) chart = echarts.init(chartRef.value)
 
-  const hist = data.recentHistory || []
-  const mlpPred = data.mlpNn?.predictedSeries || []
-  const ewmaPred = data.ewma?.predictedSeries || []
+  const hist = Array.isArray(data.recentHistory) ? data.recentHistory : []
+  const stGruPred = Array.isArray(data.stGru?.predictedSeries) ? data.stGru.predictedSeries : []
+  const mlpPred = Array.isArray(data.mlpNn?.predictedSeries) ? data.mlpNn.predictedSeries : []
+  const ewmaPred = Array.isArray(data.ewma?.predictedSeries) ? data.ewma.predictedSeries : []
 
-  const predTimes = mlpPred.length >= ewmaPred.length
-    ? mlpPred.map((i) => i.time)
-    : ewmaPred.map((i) => i.time)
+  const longestPred = [stGruPred, mlpPred, ewmaPred].reduce(
+    (best, cur) => (cur.length > best.length ? cur : best),
+    []
+  )
+  const predTimes = longestPred.map((i) => i.time)
 
   const xLabels = [...hist.map((i) => i.time), ...predTimes]
   const histSeries = [...hist.map((i) => i.flow), ...predTimes.map(() => null)]
@@ -431,61 +573,98 @@ function renderChart(data) {
   const anchor = hist.length ? hist[hist.length - 1].flow : null
   const padNulls = hist.length > 0 ? hist.slice(0, -1).map(() => null) : []
 
-  const mlpSeries = [
+  const buildPredSeries = (pred) => [
     ...padNulls,
     ...(hist.length ? [anchor] : []),
-    ...mlpPred.map((i) => i.flow)
-  ]
-  const ewmaSeries = [
-    ...padNulls,
-    ...(hist.length ? [anchor] : []),
-    ...ewmaPred.map((i) => i.flow)
+    ...pred.map((i) => i.flow)
   ]
 
-  const primaryLabel = data.fallback ? '本地启发式降级 (非 MLP)' : '轻量神经网络 (MLP_NN)'
+  const stGruReal = !data.fallback && String(data.stGruModelUsed || '').toUpperCase() === 'ST_GRU'
+  const stGruFallbackLabel = data.stGruModelUsed || (data.fallback ? 'MLP_NN_FALLBACK' : 'MLP_NN')
+  const stGruLabel = data.fallback
+    ? `ST_GRU 槽位 (离线降级: ${stGruFallbackLabel})`
+    : stGruReal
+      ? '时空深度学习 (ST_GRU)'
+      : `ST_GRU 槽位 (回退: ${stGruFallbackLabel})`
+
+  const mlpLabel = data.fallback
+    ? '本地启发式降级 (MLP_NN_FALLBACK)'
+    : '轻量神经网络 (MLP_NN)'
+  const ewmaLabel = '指数平滑基线 (EWMA)'
+
+  const thresholdMarkLine = {
+    silent: true,
+    lineStyle: { color: '#dc2626', type: 'dashed', width: 1.8 },
+    label: { position: 'insideEndTop', formatter: '警戒阈值 {c}', color: '#dc2626' },
+    data: [{ yAxis: data.threshold, name: '拥堵警戒阈值' }]
+  }
+
+  const series = [
+    {
+      name: '历史实测',
+      type: 'line',
+      data: histSeries,
+      smooth: true,
+      lineStyle: { width: 2.5, color: '#0f172a' },
+      itemStyle: { color: '#0f172a' }
+    }
+  ]
+
+  const legendData = ['历史实测']
+
+  if (stGruPred.length > 0) {
+    legendData.push(stGruLabel)
+    series.push({
+      name: stGruLabel,
+      type: 'line',
+      data: buildPredSeries(stGruPred),
+      smooth: true,
+      lineStyle: stGruReal
+        ? { width: 2.8, type: 'solid', color: '#7c3aed' }
+        : {
+            width: 2.0,
+            type: data.fallback ? 'dotted' : 'dashed',
+            color: data.fallback ? '#94a3b8' : '#a855f7'
+          },
+      itemStyle: {
+        color: stGruReal ? '#7c3aed' : data.fallback ? '#94a3b8' : '#a855f7'
+      }
+    })
+  }
+
+  legendData.push(mlpLabel, ewmaLabel)
+  series.push(
+    {
+      name: mlpLabel,
+      type: 'line',
+      data: buildPredSeries(mlpPred),
+      smooth: true,
+      lineStyle: { width: 2.4, type: 'dashed', color: '#2563eb' },
+      itemStyle: { color: '#2563eb' },
+      markLine: thresholdMarkLine
+    },
+    {
+      name: ewmaLabel,
+      type: 'line',
+      data: buildPredSeries(ewmaPred),
+      smooth: true,
+      lineStyle: { width: 2.0, type: 'dotted', color: '#f59e0b' },
+      itemStyle: { color: '#f59e0b' }
+    }
+  )
 
   chart.setOption(
     {
       tooltip: { trigger: 'axis' },
       legend: {
-        top: 6,
-        data: ['历史实测', primaryLabel, '指数平滑基线 (EWMA)']
+        top: 4,
+        type: 'scroll',
+        data: legendData
       },
-      grid: { left: 52, right: 26, top: 48, bottom: 32 },
+      grid: { left: 52, right: 26, top: 52, bottom: 32 },
       xAxis: { type: 'category', data: xLabels, boundaryGap: false },
       yAxis: { type: 'value', name: '辆/h' },
-      series: [
-        {
-          name: '历史实测',
-          type: 'line',
-          data: histSeries,
-          smooth: true,
-          lineStyle: { width: 2.5, color: '#0f172a' },
-          itemStyle: { color: '#0f172a' }
-        },
-        {
-          name: primaryLabel,
-          type: 'line',
-          data: mlpSeries,
-          smooth: true,
-          lineStyle: { width: 2.6, type: 'dashed', color: '#2563eb' },
-          itemStyle: { color: '#2563eb' },
-          markLine: {
-            silent: true,
-            lineStyle: { color: '#dc2626', type: 'dashed', width: 1.8 },
-            label: { position: 'insideEndTop', formatter: '警戒阈值 {c}', color: '#dc2626' },
-            data: [{ yAxis: data.threshold, name: '拥堵警戒阈值' }]
-          }
-        },
-        {
-          name: '指数平滑基线 (EWMA)',
-          type: 'line',
-          data: ewmaSeries,
-          smooth: true,
-          lineStyle: { width: 2.2, type: 'dotted', color: '#f59e0b' },
-          itemStyle: { color: '#f59e0b' }
-        }
-      ]
+      series
     },
     true
   )
@@ -534,7 +713,7 @@ onUnmounted(() => {
 
 <style scoped>
 .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.header-tags { display: flex; align-items: center; gap: 6px; }
+.header-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .header-sub { font-size: 12px; color: #64748b; font-weight: 400; }
 .metric-label-cell { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
 .tip-icon { color: #94a3b8; cursor: help; font-size: 14px; }

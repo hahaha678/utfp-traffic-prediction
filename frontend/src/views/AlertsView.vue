@@ -168,6 +168,7 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http from '../api/http'
+import { useAlertSse } from '../composables/useAlertSse'
 
 const route = useRoute()
 
@@ -181,15 +182,13 @@ const idempotencyKey = ref('')
 const aiText = ref('')
 const aiMode = ref('')
 const handleNote = ref('')
-const streaming = ref(false)
 const submitting = ref(false)
 const exportingAlerts = ref(false)
 const chatQuestion = ref('')
-const chatStreaming = ref(false)
 const chatTurns = ref([])
 
-let abortController = null
-let chatAbortController = null
+const { streaming, start: startAdviceStream, abort: abortCurrentStream } = useAlertSse()
+const { streaming: chatStreaming, start: startChatStream, abort: abortChatStream } = useAlertSse()
 
 function generateIdempotencyKey() {
   try {
@@ -227,22 +226,6 @@ function severityType(severity) {
   if (n === 2) return 'danger'
   if (n === 1) return 'warning'
   return 'info'
-}
-
-function abortCurrentStream() {
-  if (abortController) {
-    abortController.abort()
-    abortController = null
-  }
-  streaming.value = false
-}
-
-function abortChatStream() {
-  if (chatAbortController) {
-    chatAbortController.abort()
-    chatAbortController = null
-  }
-  chatStreaming.value = false
 }
 
 function stopStreaming() {
@@ -378,135 +361,56 @@ async function askFollowUp(presetText) {
     ElMessage.warning('请输入要追问的问题')
     return
   }
-  abortChatStream()
-  const controller = new AbortController()
-  chatAbortController = controller
 
+  const targetAlertId = selected.value.id
   chatQuestion.value = ''
-  chatStreaming.value = true
   const turn = { user: q, assistant: '' }
   chatTurns.value.push(turn)
   const reactiveTurn = chatTurns.value[chatTurns.value.length - 1]
 
-  try {
-    const token = localStorage.getItem('utfp_token')
-    const resp = await fetch(`/api/v1/alerts/${selected.value.id}/ai-chat`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ question: q }),
-      signal: controller.signal
-    })
-    if (!resp.ok || !resp.body) throw new Error('追问请求失败')
-    const reader = resp.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let buffer = ''
-    const processBlock = (block) => {
-      if (!block.trim()) return
-      let ev = 'message'
-      let dataLine = ''
-      for (const rawLine of block.split(/\r?\n/)) {
-        if (rawLine.startsWith('event:')) ev = rawLine.slice(6).trim()
-        if (rawLine.startsWith('data:')) dataLine += rawLine.slice(5).trim()
-      }
-      if (!dataLine) return
-      const payload = JSON.parse(dataLine)
-      if (ev === 'meta') aiMode.value = payload.mode
-      if (ev === 'chunk') reactiveTurn.assistant += payload.content
-    }
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const blocks = buffer.split(/\r?\n\r?\n/)
-      buffer = blocks.pop() || ''
-      for (const block of blocks) processBlock(block)
-    }
-    if (buffer.trim()) processBlock(buffer)
-  } catch (e) {
-    if (e?.name === 'AbortError') {
+  await startChatStream({
+    url: `/api/v1/alerts/${targetAlertId}/ai-chat`,
+    body: { question: q },
+    errorMessage: '追问请求失败',
+    onMeta: (payload) => {
+      if (payload?.mode) aiMode.value = payload.mode
+    },
+    onChunk: (content) => {
+      reactiveTurn.assistant += content
+    },
+    onAbort: () => {
       if (!reactiveTurn.assistant) reactiveTurn.assistant = '（已中断生成）'
-      return
+    },
+    onError: (err) => {
+      reactiveTurn.assistant = reactiveTurn.assistant || `请求失败：${err.message}`
     }
-    reactiveTurn.assistant = reactiveTurn.assistant || `请求失败：${e.message}`
-  } finally {
-    if (chatAbortController === controller) {
-      chatAbortController = null
-      chatStreaming.value = false
-    }
-  }
+  })
 }
 
 async function generateAdvice() {
   if (!selected.value) return
-  abortCurrentStream()
-
-  const controller = new AbortController()
-  abortController = controller
   const targetAlert = selected.value
 
-  streaming.value = true
   aiText.value = ''
   aiMode.value = ''
-  let completed = false
 
-  try {
-    const token = localStorage.getItem('utfp_token')
-    const resp = await fetch(`/api/v1/alerts/${targetAlert.id}/ai-advice`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      signal: controller.signal
-    })
-    if (!resp.ok || !resp.body) throw new Error('SSE 连接失败')
-
-    const reader = resp.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let buffer = ''
-
-    const processBlock = (block) => {
-      if (!block.trim()) return
-      let ev = 'message'
-      let dataLine = ''
-      for (const rawLine of block.split(/\r?\n/)) {
-        if (rawLine.startsWith('event:')) ev = rawLine.slice(6).trim()
-        if (rawLine.startsWith('data:')) dataLine += rawLine.slice(5).trim()
-      }
-      if (!dataLine) return
-      const payload = JSON.parse(dataLine)
-      if (ev === 'meta') aiMode.value = payload.mode
-      if (ev === 'chunk') aiText.value += payload.content
+  const res = await startAdviceStream({
+    url: `/api/v1/alerts/${targetAlert.id}/ai-advice`,
+    errorMessage: 'SSE 连接失败',
+    onMeta: (payload) => {
+      if (payload?.mode) aiMode.value = payload.mode
+    },
+    onChunk: (content) => {
+      aiText.value += content
+    },
+    onError: (err) => {
+      ElMessage.error(err.message || '生成预案失败')
     }
+  })
 
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const blocks = buffer.split(/\r?\n\r?\n/)
-      buffer = blocks.pop() || ''
-      for (const block of blocks) {
-        processBlock(block)
-      }
-    }
-    if (buffer.trim()) {
-      processBlock(buffer)
-    }
-    completed = true
+  if (res.completed) {
     targetAlert.aiAdvice = aiText.value
     ElMessage.success('AI 疏导预案生成完成')
-  } catch (e) {
-    if (e?.name === 'AbortError') {
-      return
-    }
-    ElMessage.error(e.message || '生成预案失败')
-  } finally {
-    if (abortController === controller) {
-      abortController = null
-      streaming.value = false
-    } else if (!completed) {
-      // switched to another ticket
-    }
   }
 }
 

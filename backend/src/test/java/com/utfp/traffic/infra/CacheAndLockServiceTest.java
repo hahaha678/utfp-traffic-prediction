@@ -1,12 +1,17 @@
 package com.utfp.traffic.infra;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisKeyCommands;
+import org.springframework.data.redis.connection.RedisStreamCommands;
+import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.ScanOptions;
+import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -335,5 +340,86 @@ class CacheAndLockServiceTest {
         svc.evictByPrefix("utfp:dashboard:");
         assertEquals(1, scanInvocations.get(), "Redis 前缀驱逐应使用非阻塞 SCAN 而非 KEYS");
         assertEquals(1, delInvocations.get(), "SCAN 匹配到的键应批量删除");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void appendStreamUsesApproximateMaxLen10000ByDefaultAndSupportsCustomMaxLen() {
+        StreamOperations<String, Object, Object> streamOps = mock(StreamOperations.class);
+        when(streamOps.add(any(MapRecord.class), any(RedisStreamCommands.XAddOptions.class)))
+                .thenReturn(RecordId.of("1700000000000-0"));
+
+        StringRedisTemplate redis = new StringRedisTemplate() {
+            @Override
+            public <T> T execute(RedisCallback<T> action) {
+                return (T) "PONG";
+            }
+
+            @Override
+            public StreamOperations<String, Object, Object> opsForStream() {
+                return streamOps;
+            }
+        };
+
+        CacheAndLockService svc = new CacheAndLockService(providerOf(redis), true);
+        Map<String, String> fields = Map.of("eventType", "ALERT_CREATED", "alertId", "101");
+
+        String recordId = svc.appendStream(AlertEventBus.STREAM_KEY, fields);
+        assertEquals("1700000000000-0", recordId);
+
+        ArgumentCaptor<MapRecord<String, Object, Object>> recordCaptor = ArgumentCaptor.forClass(MapRecord.class);
+        ArgumentCaptor<RedisStreamCommands.XAddOptions> optionsCaptor =
+                ArgumentCaptor.forClass(RedisStreamCommands.XAddOptions.class);
+        verify(streamOps).add(recordCaptor.capture(), optionsCaptor.capture());
+
+        assertEquals(AlertEventBus.STREAM_KEY, recordCaptor.getValue().getStream());
+        RedisStreamCommands.XAddOptions defaultOptions = optionsCaptor.getValue();
+        assertTrue(defaultOptions.hasMaxlen());
+        assertEquals(CacheAndLockService.DEFAULT_STREAM_MAX_LEN, defaultOptions.getMaxlen());
+        assertEquals(10_000L, defaultOptions.getMaxlen());
+        assertTrue(defaultOptions.isApproximateTrimming());
+
+        // 显式指定 maxLen 与非正数回落默认值均携带 approximateTrimming=true
+        svc.appendStream(AlertEventBus.STREAM_KEY, fields, 2048L);
+        svc.appendStream(AlertEventBus.STREAM_KEY, fields, 0L);
+
+        ArgumentCaptor<RedisStreamCommands.XAddOptions> allOptionsCaptor =
+                ArgumentCaptor.forClass(RedisStreamCommands.XAddOptions.class);
+        verify(streamOps, times(3)).add(any(MapRecord.class), allOptionsCaptor.capture());
+        List<RedisStreamCommands.XAddOptions> captured = allOptionsCaptor.getAllValues();
+        assertEquals(2048L, captured.get(1).getMaxlen());
+        assertTrue(captured.get(1).isApproximateTrimming());
+        assertEquals(10_000L, captured.get(2).getMaxlen());
+        assertTrue(captured.get(2).isApproximateTrimming());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void appendStreamDegradesGracefullyWithoutThrowingWhenOfflineOrRedisErrors() {
+        CacheAndLockService localOnly = createLocalOnlyService();
+        assertNull(localOnly.appendStream(AlertEventBus.STREAM_KEY, Map.of("eventType", "ALERT_CREATED")));
+
+        StreamOperations<String, Object, Object> failingStreamOps = mock(StreamOperations.class);
+        when(failingStreamOps.add(any(MapRecord.class), any(RedisStreamCommands.XAddOptions.class)))
+                .thenThrow(new RuntimeException("redis stream write failed"));
+
+        StringRedisTemplate redis = new StringRedisTemplate() {
+            @Override
+            public <T> T execute(RedisCallback<T> action) {
+                return (T) "PONG";
+            }
+
+            @Override
+            public StreamOperations<String, Object, Object> opsForStream() {
+                return failingStreamOps;
+            }
+        };
+
+        CacheAndLockService svc = new CacheAndLockService(providerOf(redis), true);
+        assertDoesNotThrow(() -> {
+            String result = svc.appendStream(AlertEventBus.STREAM_KEY, Map.of("eventType", "ALERT_CREATED"));
+            assertNull(result);
+        });
+        assertFalse(svc.isRedisAvailable(), "Stream 写入异常后应立即标记 Redis 降级进入冷却期");
     }
 }
