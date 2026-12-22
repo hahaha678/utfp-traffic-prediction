@@ -2,12 +2,10 @@ package com.utfp.traffic.controller;
 
 import com.utfp.traffic.common.ApiResponse;
 import com.utfp.traffic.infra.AuditLog;
-import com.utfp.traffic.mapper.SysAuditLogMapper;
 import com.utfp.traffic.service.TrafficSimulatorService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -21,13 +19,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class SimulatorController {
     private final TrafficSimulatorService simulatorService;
 
-    @Autowired
     public SimulatorController(TrafficSimulatorService simulatorService) {
         this.simulatorService = simulatorService;
-    }
-
-    public SimulatorController(TrafficSimulatorService simulatorService, SysAuditLogMapper auditLogMapper) {
-        this(simulatorService);
     }
 
     @Operation(summary = "查询模拟实时采集引擎状态", description = "返回当前运行状态、采集间隔、执行轮次、累计写入量、追踪模拟数据量与虚拟时刻")

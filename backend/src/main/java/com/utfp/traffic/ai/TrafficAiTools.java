@@ -1,6 +1,7 @@
 package com.utfp.traffic.ai;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.utfp.traffic.entity.CongestionAlert;
 import com.utfp.traffic.entity.RoadStation;
 import com.utfp.traffic.entity.TrafficRecord;
@@ -11,6 +12,7 @@ import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.stereotype.Component;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -38,10 +40,7 @@ public class TrafficAiTools {
         if (stationId == null) return "未提供卡口 ID";
         RoadStation st = stationMapper.selectById(stationId);
         if (st == null) return "未找到卡口 #" + stationId;
-        TrafficRecord latest = recordMapper.selectOne(new LambdaQueryWrapper<TrafficRecord>()
-                .eq(TrafficRecord::getStationId, stationId)
-                .orderByDesc(TrafficRecord::getRecordTime)
-                .last("LIMIT 1"));
+        TrafficRecord latest = findLatestRecord(stationId);
         if (latest == null) {
             return String.format("%s（%s）暂无实时监测记录，流量阈值 %d 辆/h。",
                     st.getStationName(), st.getDistrict(), st.getFlowThreshold());
@@ -66,10 +65,7 @@ public class TrafficAiTools {
         if (stations.isEmpty()) return district + " 暂无在线卡口";
 
         return stations.stream().map(st -> {
-            TrafficRecord rec = recordMapper.selectOne(new LambdaQueryWrapper<TrafficRecord>()
-                    .eq(TrafficRecord::getStationId, st.getId())
-                    .orderByDesc(TrafficRecord::getRecordTime)
-                    .last("LIMIT 1"));
+            TrafficRecord rec = findLatestRecord(st.getId());
             if (rec == null) return st.getStationName() + "：无记录";
             String lvl = rec.getCongestionLevel() == 2 ? "拥堵" : (rec.getCongestionLevel() == 1 ? "缓行" : "畅通");
             return String.format("%s（流量 %d 辆/h，均速 %.1f km/h，%s）",
@@ -81,14 +77,30 @@ public class TrafficAiTools {
     @Tool(description = "查询指定卡口最近已处置完结的历史拥堵案例与人工疏导措施，供本次预案参考")
     public String queryRecentHandledCases(
             @ToolParam(description = "监测卡口 ID") Long stationId) {
-        List<CongestionAlert> list = alertMapper.selectList(new LambdaQueryWrapper<CongestionAlert>()
-                .eq(stationId != null, CongestionAlert::getStationId, stationId)
-                .eq(CongestionAlert::getStatus, 1)
-                .orderByDesc(CongestionAlert::getHandledAt)
-                .last("LIMIT 3"));
+        Page<CongestionAlert> page = alertMapper.selectPage(
+                Page.of(1, 3, false),
+                new LambdaQueryWrapper<CongestionAlert>()
+                        .eq(stationId != null, CongestionAlert::getStationId, stationId)
+                        .eq(CongestionAlert::getStatus, 1)
+                        .orderByDesc(CongestionAlert::getHandledAt));
+        List<CongestionAlert> list = (page != null && page.getRecords() != null)
+                ? page.getRecords()
+                : Collections.emptyList();
         if (list.isEmpty()) return "该卡口暂无历史完结处置案例。";
         return list.stream()
                 .map(a -> String.format("工单#%d（%s）：%s", a.getId(), a.getHandledAt(), a.getHandleNote()))
                 .collect(Collectors.joining(" | "));
+    }
+
+    private TrafficRecord findLatestRecord(Long stationId) {
+        Page<TrafficRecord> page = recordMapper.selectPage(
+                Page.of(1, 1, false),
+                new LambdaQueryWrapper<TrafficRecord>()
+                        .eq(TrafficRecord::getStationId, stationId)
+                        .orderByDesc(TrafficRecord::getRecordTime));
+        if (page == null || page.getRecords() == null || page.getRecords().isEmpty()) {
+            return null;
+        }
+        return page.getRecords().get(0);
     }
 }
