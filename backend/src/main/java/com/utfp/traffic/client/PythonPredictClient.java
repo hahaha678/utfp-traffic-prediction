@@ -197,6 +197,82 @@ public class PythonPredictClient {
         return fallbackCompare(horizonSteps, history, safeNeighbors, elapsedMs);
     }
 
+    /**
+     * 调用 Python 微服务进行三模型（ST_GRU vs MLP_NN vs EWMA）对比预测；
+     * 受 Resilience4j 熔断保护，异常、非 200 或超时自动降级至 Java 本地实现。
+     * 注意：Python 正常返回但内部将 st_gru 回退为 MLP_NN/EWMA 时，fallback 仍为 false。
+     */
+    public CompareModelsResult predictCompareModels(Long stationId,
+                                                    int horizonSteps,
+                                                    List<Map<String, Object>> history,
+                                                    List<Double> neighborFlows) {
+        long startNs = System.nanoTime();
+        List<Double> safeNeighbors = neighborFlows == null ? List.of() : neighborFlows;
+        if (circuitBreaker != null && !circuitBreaker.tryAcquirePermission()) {
+            log.warn("Python 三模型对比预测熔断器处于开启状态，触发本地降级 (stationId={})", stationId);
+            return fallbackCompareModels(horizonSteps, history, safeNeighbors, 0);
+        }
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("station_id", stationId);
+            body.put("horizon_steps", horizonSteps);
+            body.put("history", history);
+            body.put("neighbor_flows", safeNeighbors);
+
+            String json = objectMapper.writeValueAsString(body);
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(serviceUrl + "/predict/compare-models"))
+                    .timeout(Duration.ofMillis(timeoutMs))
+                    .header("Content-Type", "application/json");
+            String traceId = MDC.get("traceId");
+            if (traceId != null && !traceId.isBlank()) {
+                reqBuilder.header("X-Trace-Id", traceId);
+            }
+            HttpRequest req = reqBuilder
+                    .POST(HttpRequest.BodyPublishers.ofString(json))
+                    .build();
+
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200) {
+                JsonNode root = objectMapper.readTree(resp.body());
+                ModelOutput stGru = parseModelOutput(root.path("st_gru"));
+                ModelOutput mlp = parseModelOutput(root.path("mlp_nn"));
+                ModelOutput ewma = parseModelOutput(root.path("ewma"));
+                if (!stGru.predictedSeries().isEmpty()
+                        && !mlp.predictedSeries().isEmpty()
+                        && !ewma.predictedSeries().isEmpty()) {
+                    if (circuitBreaker != null) {
+                        circuitBreaker.onSuccess(System.nanoTime() - startNs, TimeUnit.NANOSECONDS);
+                    }
+                    boolean dlModelReady = root.path("dl_model_ready").asBoolean(false);
+                    String rawModelUsed = root.path("st_gru_model_used").asText("");
+                    String stGruModelUsed = !rawModelUsed.isBlank()
+                            ? rawModelUsed
+                            : (dlModelReady ? "ST_GRU" : "MLP_NN");
+                    int elapsedMs = root.path("elapsed_ms").asInt((int) ((System.nanoTime() - startNs) / 1_000_000L));
+                    return new CompareModelsResult(stGru, stGruModelUsed, mlp, ewma, dlModelReady, false, elapsedMs);
+                }
+            }
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            log.warn("Python 三模型对比预测返回异常响应 (status={})，触发本地对比降级 (stationId={}, elapsedMs={}ms)",
+                    resp.statusCode(), stationId, elapsedMs);
+            if (circuitBreaker != null) {
+                circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS,
+                        new IllegalStateException("HTTP " + resp.statusCode()));
+            }
+        } catch (Exception ex) {
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            log.warn("Python 三模型对比预测调用失败 ({}: {})，触发本地对比降级 (stationId={}, elapsedMs={}ms)",
+                    ex.getClass().getSimpleName(), ex.getMessage(), stationId, elapsedMs);
+            if (circuitBreaker != null) {
+                circuitBreaker.onError(System.nanoTime() - startNs, TimeUnit.NANOSECONDS, ex);
+            }
+            // 降级到 Java 本地对比预测保障系统高可用
+        }
+        int elapsedMs = (int) ((System.nanoTime() - startNs) / 1_000_000L);
+        return fallbackCompareModels(horizonSteps, history, safeNeighbors, elapsedMs);
+    }
+
     private List<Map<String, Object>> parseSeries(JsonNode seriesNode) {
         List<Map<String, Object>> series = new ArrayList<>();
         if (seriesNode == null || !seriesNode.isArray()) {
@@ -348,6 +424,20 @@ public class PythonPredictClient {
         return new CompareResult(mlp, ewma, true, elapsedMs);
     }
 
+    private CompareModelsResult fallbackCompareModels(int horizonSteps,
+                                                      List<Map<String, Object>> history,
+                                                      List<Double> neighborFlows,
+                                                      int elapsedMs) {
+        CompareResult base = fallbackCompare(horizonSteps, history, neighborFlows, elapsedMs);
+        ModelOutput mlp = base.mlpNn();
+        List<Map<String, Object>> stGruSeries = new ArrayList<>(mlp.predictedSeries().size());
+        for (Map<String, Object> point : mlp.predictedSeries()) {
+            stGruSeries.add(new LinkedHashMap<>(point));
+        }
+        ModelOutput stGru = new ModelOutput(stGruSeries, mlp.mae(), mlp.rmse(), mlp.mape());
+        return new CompareModelsResult(stGru, "MLP_NN_FALLBACK", mlp, base.ewma(), false, true, base.elapsedMs());
+    }
+
     private double[] computeHeuristicBacktestMetrics(List<Double> flows,
                                                      LocalDateTime lastCursor,
                                                      List<Double> neighborFlows,
@@ -497,6 +587,16 @@ public class PythonPredictClient {
     public record CompareResult(
             ModelOutput mlpNn,
             ModelOutput ewma,
+            boolean fallback,
+            int elapsedMs
+    ) {}
+
+    public record CompareModelsResult(
+            ModelOutput stGru,
+            String stGruModelUsed,
+            ModelOutput mlpNn,
+            ModelOutput ewma,
+            boolean dlModelReady,
             boolean fallback,
             int elapsedMs
     ) {}

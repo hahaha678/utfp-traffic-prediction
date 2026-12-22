@@ -28,7 +28,7 @@ import java.math.BigDecimal;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-@Tag(name = "4. 短时交通流量预测与评估", description = "单模型/双模型时空对比预测与历史评估记录")
+@Tag(name = "4. 短时交通流量预测与评估", description = "单模型/三模型时空对比预测与历史评估记录")
 @RestController
 @RequestMapping("/api/v1/predictions")
 public class PredictionController {
@@ -184,27 +184,42 @@ public class PredictionController {
             }
         }
 
-        PythonPredictClient.CompareResult res = predictClient.predictCompare(
+        PythonPredictClient.CompareModelsResult res = predictClient.predictCompareModels(
                 station.getId(), req.horizonSteps(), histPayload, neighborFlows);
+        PythonPredictClient.ModelOutput stGru = res.stGru();
         PythonPredictClient.ModelOutput mlp = res.mlpNn();
         PythonPredictClient.ModelOutput ewma = res.ewma();
+        String stGruModelUsed = (res.stGruModelUsed() != null && !res.stGruModelUsed().isBlank())
+                ? res.stGruModelUsed()
+                : (res.fallback() ? "MLP_NN_FALLBACK" : "MLP_NN");
+        boolean dlModelReady = !res.fallback() && res.dlModelReady();
+
+        boolean useStGruAsPrimary = !res.fallback()
+                && "ST_GRU".equals(stGruModelUsed)
+                && stGru != null
+                && stGru.predictedSeries() != null
+                && !stGru.predictedSeries().isEmpty();
+        String primaryModelName = res.fallback()
+                ? "MLP_NN_FALLBACK"
+                : (useStGruAsPrimary ? "ST_GRU" : "MLP_NN");
+        PythonPredictClient.ModelOutput primaryOutput = useStGruAsPrimary ? stGru : mlp;
 
         JwtAuthFilter.LoginUser user = (JwtAuthFilter.LoginUser) auth.getPrincipal();
         PredictionTask task = new PredictionTask();
         task.setStationId(station.getId());
         task.setUserId(user.userId());
-        task.setModelName(res.fallback() ? "MLP_NN_FALLBACK" : "MLP_NN");
+        task.setModelName(primaryModelName);
         task.setHorizonSteps(req.horizonSteps());
-        task.setPredictedSeries(objectMapper.writeValueAsString(mlp.predictedSeries()));
-        task.setMae(BigDecimal.valueOf(mlp.mae()));
-        task.setRmse(BigDecimal.valueOf(mlp.rmse()));
-        task.setMape(BigDecimal.valueOf(mlp.mape()));
+        task.setPredictedSeries(objectMapper.writeValueAsString(primaryOutput.predictedSeries()));
+        task.setMae(BigDecimal.valueOf(primaryOutput.mae()));
+        task.setRmse(BigDecimal.valueOf(primaryOutput.rmse()));
+        task.setMape(BigDecimal.valueOf(primaryOutput.mape()));
         taskMapper.insert(task);
 
-        int peakFlow = mlp.predictedSeries().stream()
+        int peakFlow = primaryOutput.predictedSeries().stream()
                 .mapToInt(p -> ((Number) p.get("flow")).intValue())
                 .max().orElse(0);
-        String peakTime = mlp.predictedSeries().stream()
+        String peakTime = primaryOutput.predictedSeries().stream()
                 .filter(p -> ((Number) p.get("flow")).intValue() == peakFlow)
                 .map(p -> String.valueOf(p.get("time")))
                 .findFirst().orElse("");
@@ -216,7 +231,7 @@ public class PredictionController {
         Long existingAlertId = null;
         String existingAlertTime = null;
         if (alertTriggered && Boolean.TRUE.equals(req.autoAlert())) {
-            String msg = String.format("%s 双模型对比预测 %s 流量峰值将达 %d 辆/h，超出警戒阈值 %d 辆/h。",
+            String msg = String.format("%s 三模型对比预测 %s 流量峰值将达 %d 辆/h，超出警戒阈值 %d 辆/h。",
                     task.getModelName(), peakTime, peakFlow, threshold);
             AlertCheckResult check = tryCreatePredictedAlert(
                     station, task.getId(), peakFlow, threshold, msg);
@@ -236,13 +251,9 @@ public class PredictionController {
             recentHist.add(point);
         }
 
-        Map<String, Object> mlpMap = new LinkedHashMap<>();
-        mlpMap.put("predictedSeries", mlp.predictedSeries());
-        mlpMap.put("metrics", Map.of("mae", mlp.mae(), "rmse", mlp.rmse(), "mape", mlp.mape()));
-
-        Map<String, Object> ewmaMap = new LinkedHashMap<>();
-        ewmaMap.put("predictedSeries", ewma.predictedSeries());
-        ewmaMap.put("metrics", Map.of("mae", ewma.mae(), "rmse", ewma.rmse(), "mape", ewma.mape()));
+        Map<String, Object> stGruMap = toModelResultMap(stGru != null ? stGru : mlp);
+        Map<String, Object> mlpMap = toModelResultMap(mlp);
+        Map<String, Object> ewmaMap = toModelResultMap(ewma);
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("taskId", task.getId());
@@ -251,6 +262,9 @@ public class PredictionController {
         data.put("modelName", task.getModelName());
         data.put("threshold", threshold);
         data.put("recentHistory", recentHist);
+        data.put("stGru", stGruMap);
+        data.put("stGruModelUsed", stGruModelUsed);
+        data.put("dlModelReady", dlModelReady);
         data.put("mlpNn", mlpMap);
         data.put("ewma", ewmaMap);
         data.put("peakFlow", peakFlow);
@@ -262,6 +276,16 @@ public class PredictionController {
         data.put("existingAlertTime", existingAlertTime);
         data.put("fallback", res.fallback());
         return ApiResponse.ok(data);
+    }
+
+    private Map<String, Object> toModelResultMap(PythonPredictClient.ModelOutput output) {
+        Map<String, Object> modelMap = new LinkedHashMap<>();
+        modelMap.put("predictedSeries", output != null && output.predictedSeries() != null ? output.predictedSeries() : List.of());
+        double mae = output != null ? output.mae() : 0.0;
+        double rmse = output != null ? output.rmse() : 0.0;
+        double mape = output != null ? output.mape() : 0.0;
+        modelMap.put("metrics", Map.of("mae", mae, "rmse", rmse, "mape", mape));
+        return modelMap;
     }
 
     /**
