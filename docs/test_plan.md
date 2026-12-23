@@ -1,7 +1,7 @@
 # UTFP 城市交通流量监测与短时预测系统 — 综合测试方案
 
-> **适用版本**：v2.0.0  
-> **测试目标**：在已完成单元测试与本地无 Redis（`CAFFEINE_FALLBACK`）验证的基础上，系统性覆盖 Docker Compose 五容器全栈编排、真实 Redis 分布式链路、Nginx 网关转发与隔离、DeepSeek 在线 AI 研判、预测模型对齐与降级回测、高并发一致性压测及前端端到端交互。
+> **适用版本**：v2.1.0（历史归档含 v2.0.0 / v2.0.1 实测基线）  
+> **测试目标**：在三端全量自动化单测（后端 164 项、预测服务 24 项、前端 ESLint + Vitest 40 项 + Vite Build）的基础上，系统性覆盖 Docker Compose 五容器全栈编排、真实 Redis 分布式链路、Nginx 网关防护与 TraceId 透传、Phase A–D 重构项（三模型对比预测与 `MLP_NN` TTL/LRU 缓存、Controller→Service 分层、MyBatis-Plus 分页、Apache Commons CSV 导入导出、`prod` 安全基线）、DeepSeek 在线 AI 研判、高并发一致性压测及前端端到端交互。
 
 ---
 
@@ -13,22 +13,22 @@
 |------|------------|------|----------|
 | **本机硬件与 OS** | Windows 11 (10.0.22631) / AMD Ryzen 7 8845H (8C/16T) / 27.8 GB RAM | 宿主环境 | 就绪 |
 | **环境 A（本地源码）** | JDK 25、Maven 3.9.11、Node 24.22.1、Python 3.12.10、MySQL 8.0、DeepSeek API Key（已配置）、无 Redis（`CAFFEINE_FALLBACK`） | 单元测试、DeepSeek 在线实测、单机降级模式压测 | **已完成实测** |
-| **环境 B（Docker 全栈）** | Docker Desktop 4.103.0（Docker 29.10.2 / Compose v5.8.1 / WSL2）、`mysql:8.0`、`redis:7-alpine`、`predict-service`、`backend`、`frontend`（Nginx 1.27） | 5 容器全栈联调、真实 Redis 模式、Nginx 网关与端口隔离、容器时区与持久化 | **已激活并于 2026-12-22 全量执行** |
+| **环境 B（Docker 全栈）** | Docker Desktop 4.103.0（Docker 29.10.2 / Compose v5.8.1 / WSL2）、`mysql:8.0`、`redis:7-alpine`、`predict-service`、`backend`、`frontend`（Nginx 1.27） | 5 容器全栈联调、真实 Redis 模式、Nginx 网关与端口隔离、Phase A–D 回归与压测 | **2026-12-23 完成 v2.1.0（`dcc138c`）全量回归实测** |
 | **环境 C（GitHub CI）** | Ubuntu Latest（JDK 21 / Python 3.12 / Node 20 / Docker Buildx） | 跨平台 Linux 回归、4-Job 并行构建 | 随 push 自动触发 |
 
 ### 1.2 测试覆盖矩阵
 
-| 测试域 | 用例数 | 已通过 | 待执行（重启后） | 说明 |
-|--------|:------:|:------:|:----------------:|------|
-| 自动化单测与构建 | 5 | 5 | 0 | 后端 104 项 + 预测 18 项 + 前端构建 + 2 个脚本（v2.0.1 修复后复跑确认） |
-| Docker 编排与初始化 | 5 | 5 | 0 | 五容器 healthy / 数据初始化 / 时区 / 持久化全部实测通过 |
-| Nginx 网关与端口隔离 | 6 | 6 | 0 | 含 SPA / SSE / WebSocket / `/actuator` 403；GW-02 已闭环（见 §6） |
-| 真实 Redis 分布式模式 | 6 | 6 | 0 | 缓存 / Lua 限流 / 幂等 / 黑名单 / Stream / 故障降级与恢复 |
-| 预测模型与降级回测 | 4 | 4 | 0 | 后端与接口、浏览器降级 UI 均已实测 |
-| DeepSeek 在线研判 | 4 | 4 | 0 | 真实 SSE + `@Tool` + 浏览器抽屉 + 无 Key 分支均已通过（见 §6） |
-| 安全、权限与审计 | 5 | 5 | 0 | SC-02 已闭环（406 修正后复测全过） |
-| 高并发压测（真实 Redis） | 6 | 6 | 0 | 真实 Redis 6/6 PASS，已与 Caffeine 基线对照（见 §5.4） |
-| 前端交互与导入端到端 | 4 | 4 | 0 | 大屏/监控/仿真/CSV/异常 TraceId 均已通过（见 §6） |
+| 测试域 | 用例数 | 已通过 | 待执行 | 说明 |
+|--------|:------:|:------:|:------:|------|
+| 自动化单测与构建 | 5 | 5 | 0 | **v2.1.0 实测**：后端 164/164 + 预测 24/24 + 前端 ESLint / Vitest 40/40（8 文件）/ Build + 2 个工具脚本 |
+| Docker 编排与初始化 | 5 | 5 | 0 | 五容器（含 v2.1.0 `dcc138c` 重建）全部 healthy / 数据初始化 / 时区 / 持久化通过 |
+| Nginx 网关与端口隔离 | 6 | 6 | 0 | 含 SPA / 精确 `/api/v1/alerts` / SSE / WebSocket / `/actuator*` & Swagger `403` / 安全响应头 / `X-Trace-Id` 三端透传 |
+| 真实 Redis 分布式模式 | 6 | 6 | 0 | 缓存 / Lua 限流 / 幂等 / 黑名单 / Stream `MAXLEN` / 故障降级与恢复 |
+| 预测模型与降级回测 | 4 | 4 | 0 | **v2.1.0**：`ST_GRU` / `MLP_NN` / `EWMA` 三模型对比、`MLP_NN` TTL/LRU 缓存（`100ms→3ms`）与本地降级回测 |
+| DeepSeek 在线研判 | 4 | 4 | 0 | 真实 SSE（`@microsoft/fetch-event-source`）+ `@Tool` + 多轮追问 + 无 Key 降级 |
+| 安全、分页、CSV 与审计 | 5 | 5 | 0 | MyBatis-Plus 分页、Commons CSV 模板/导入/流式导出、`prod` 安全基线核查、RBAC 与异步审计 |
+| 高并发压测（真实 Redis） | 6 | 6 | 0 | **v2.1.0 真实 Redis 6/6 PASS**，已与 Caffeine 及 v2.0 基线对照（见 §7.4） |
+| 前端交互与导入端到端 | 4 | 4 | 0 | 大屏/监控抽屉/仿真/三模型预测/AI SSE/CSV 交互（v2.1.0 实机验收见 §7.5） |
 
 ---
 
@@ -38,9 +38,9 @@
 
 | 编号 | 测试项 | 执行命令 / 方法 | 预期结果 | 状态 |
 |------|--------|-----------------|----------|------|
-| `TC-UT-01` | 后端单元测试 | `cd backend && mvn -B test` | 104 项全通过（含 `PythonPredictClientTest` 真实回测回归测试） | ✅ 已通过（修复后复跑 104/104：97 基线 + 新增异常处理器 6 + 外部 PayloadTest 1） |
-| `TC-UT-02` | 预测微服务单测 | `cd predict-service && python -m unittest discover -s tests -v` | 18 项全通过，含 `LSTM` 别名返回 `MLP_NN` 与 `X-Trace-Id` CRLF 清洗 | ✅ 已通过（修复后复跑 18/18，含外部新增 GRU 相关 6 项） |
-| `TC-UT-03` | 前端生产构建 | `cd frontend && npm run build` | Vite 生产打包无报错退出（0） | ✅ 已通过（Docker 镜像构建时 Vite 生产构建成功） |
+| `TC-UT-01` | 后端单元测试 | `cd backend && mvn -B test` | 164 项全通过（含分层 Service / 强类型 VO / `LocalFallbackPredictor` / `ProdSecurityGuard` / `MyBatisPlusConfig` / Commons CSV / 乐观锁 / SingleFlight 等） | ✅ 已通过（v2.1.0 实测 164/164，Maven 10.89s） |
+| `TC-UT-02` | 预测微服务单测 | `cd predict-service && python -m unittest discover -s tests -v` | 24 项全通过，含 `ST_GRU` ONNX 推理与降级、`MLP_NN` TTL/LRU 缓存隔离、`LSTM` 别名与 `X-Trace-Id` CRLF 清洗 | ✅ 已通过（v2.1.0 实测 24/24，1.404s） |
+| `TC-UT-03` | 前端规范、单测与构建 | `cd frontend && npm run lint && npm run test && npm run build` | ESLint 0 报错、Vitest 8 文件 40/40 全通过、Vite 生产打包无报错（0） | ✅ 已通过（v2.1.0 实测：lint 2.86s / Vitest 40/40 4.83s / build 6.79s） |
 | `TC-UT-04` | Windows 启动器预检 | `powershell -ExecutionPolicy Bypass -File .\start_dev.ps1 -DryRun` | 正常加载 `.env` 并检出 JDK/Maven/Node/venv/`node_modules` | ✅ 已通过（-DryRun 复跑；8080 Warn 为 Docker 后端占用，非失败） |
 | `TC-UT-05` | PeMS 数据转换自测 | `python scripts/convert_pems.py --demo` | 输出 `[DEMO PASS]`，32 行数据零跳过且表头合法 | ✅ 已通过（[DEMO PASS] 32 行零跳过） |
 
@@ -124,9 +124,9 @@
 
 | 编号 | 压测场景 | 验收断言（Hard Assert） | 对比目标 | 状态 |
 |------|----------|-------------------------|----------|------|
-| `TC-PF-01` | 100 并发冷读大屏防击穿 | `HTTP 200 = 100/100`，`ΔdbLoads == 1`，`Δcoalesced + Δhits == 99` | 记录真实 Redis 模式 QPS 与 P95 延迟 | ✅ 已通过（真实 Redis：100/100，ΔdbLoads=1） |
-| `TC-PF-02` | 100 并发热缓存稳态读（500 请求） | 零失败，P95 延迟稳定 | 与 Caffeine 基线 `2224 QPS` 对比 | ✅ 已通过（500 热读零失败，1437 QPS） |
-| `TC-PF-03` | 50×40 突发异步上报削峰 | `HTTP 202 = 50/50`，`drained == True`，`persistedDelta == 2000` | 记录突发受理吞吐与端到端落库吞吐 | ✅ 已通过（202×50，drained，persistedDelta=2000） |
+| `TC-PF-01` | 100 并发冷读大屏防击穿 | `HTTP 200 = 100/100`，`ΔdbLoads == 1`，`Δcoalesced + Δhits == 99` | 记录真实 Redis 模式 QPS 与 P95 延迟 | ✅ 已通过（v2.1.0 真实 Redis：100/100，ΔdbLoads=1，852.38 QPS） |
+| `TC-PF-02` | 100 并发热缓存稳态读（500 请求） | 零失败，P95 延迟稳定 | 与 Caffeine 基线 `2224 QPS` 对比 | ✅ 已通过（v2.1.0 实测 500 热读零失败，1211.71 QPS） |
+| `TC-PF-03` | 50×40 突发异步上报削峰 | `HTTP 202 = 50/50`，`drained == True`，`persistedDelta == 2000` | 记录突发受理吞吐与端到端落库吞吐 | ✅ 已通过（v2.1.0 实测 202×50，drained，persistedDelta=2000，受理 35,063.3 条/s） |
 | `TC-PF-04` | 20 并发处置同一工单乐观锁 | 严格 `1×200 + 19×409`，静默覆盖为 `0` | 强一致校验 | ✅ 已通过（严格 1×200 + 19×409） |
 | `TC-PF-05` | 10 并发同 Key 派单幂等防重 | 严格 `1×200 + 9×409`（经真实 Redis 锁） | 强一致校验 | ✅ 已通过（严格 1×200 + 9×409） |
 | `TC-PF-06` | 全局限流 + 临时数据零残留 | 首次触发 429 符合窗口配额且带 `Retry-After`；压测后 `BENCH-TMP` 与流量数完全恢复 `8` / `768` | 零污染验收 | ✅ 已通过（429 带 Retry-After，零残留 8/768） |
@@ -176,13 +176,13 @@ python scripts/benchmark_concurrency.py --mode full
 
 ## 4. 准出标准（Exit Criteria）
 
-满足以下全部条件后，视为 v2.0.0 全栈测试通过，可归档测试结果并推送最终版本至 GitHub：
+满足以下全部条件后，视为 v2.1.0 全栈测试通过，可归档测试结果并发布：
 
-1. **自动化测试 100% 通过**：后端 104 项 + 预测服务 18 项 + 前端生产构建 + GitHub Actions 4-Job 全绿。
-2. **Docker 5 容器零异常运行**：全部 5 个服务达到 `healthy`，容器时区均为 `Asia/Shanghai`，重启持久化卷不丢数据。
+1. **自动化测试 100% 通过**：后端 164 项 + 预测服务 24 项 + 前端 ESLint / Vitest 40 项（8 文件）/ Vite 生产构建 + GitHub Actions 4-Job 全绿。
+2. **Docker 5 容器零异常运行**：全部 5 个服务基于最新提交重建后达到 `healthy`，容器时区均为 `Asia/Shanghai`，重启持久化卷不丢数据。
 3. **真实 Redis 模式全链路通过**：`TC-RD-01 ~ 06` 与 `benchmark_concurrency.py --mode full` 6/6 断言全部 `PASS`，且临时数据零残留。
-4. **安全与隔离无缺口**：Nginx 对 `/actuator` 返回 `403`，后端默认仅监听 `127.0.0.1:8080`，`/actuator/health` 匿名不暴露内部组件详情，`/actuator/prometheus` 仅 `ADMIN` 可访问。
-5. **核心业务与降级如实呈现**：DeepSeek 在线 SSE 与 `@Tool` 正常；`LSTM` 别名入库与返回均为 `MLP_NN`；预测服务离线降级时前端明确展示「离线降级（本地启发式曲线，非 MLP）」且使用真实回测误差。
+4. **安全基线与隔离无缺口**：Nginx 对 `/actuator*`、`/swagger-ui*`、`/v3/api-docs*` 返回 `403` 并下发安全响应头；后端默认仅监听 `127.0.0.1:8080`；`prod` Profile 安全基线（强 `JWT_SECRET` 校验、CORS 白名单、关闭弱口令初始化与公开 Swagger）与源码一致。
+5. **Phase A–D 核心重构与降级如实呈现**：三模型 `/predict/compare-models` 全栈闭环与 `MLP_NN` TTL/LRU 缓存生效；MyBatis-Plus 分页、Apache Commons CSV 模板/导入/流式导出正常；DeepSeek 在线 SSE（`@microsoft/fetch-event-source`）与 `@Tool` 正常；离线降级如实上报。
 
 ---
 
@@ -266,4 +266,73 @@ python scripts/benchmark_concurrency.py --mode full
 - OBS-02（`ApiResponse.fail` 业务码语义 19 处）按 fix_plan §5 只文档化契约，全量 HTTP 状态化列入 v2.1。
 - 实施期间工作区存在一轮外部改动（预警 enrich 去 N+1 / 预测 GRU 等）：其后端测试（104 中的 PayloadTest 1 项）与预测测试（18 项）均已一并复跑通过，镜像重建时已包含；本节清理仅删除本次回归在 16:33 后产生的预测任务（id 14、15）并还原预警 1 的 `ai_advice`，最终基线恢复 8/768/2/7/6。
 - **准出结论（v2.0.1）**：测试文档 §4 五条标准中本地可验项全部达成，可归档并推送；GitHub Actions 4-Job 以 push 后 CI 结果为最终确认。
+
+---
+
+## 7. v2.1.0 全栈回归验收与压测实测记录（2026-12-23，基线提交 `dcc138c`）
+
+> 执行环境：Windows 11 + Docker Compose 五容器全栈（真实 Redis 模式，`cacheMode=REDIS`、`redisOnline=true`），基于提交 `dcc138c` 重新构建镜像并完成全套单测、Phase A–D 核心重构项逐项验证与高并发压测。
+
+### 7.1 三端自动化校验实测
+
+| 模块 | 执行命令 | 结果 | 耗时 | 备注 |
+|------|----------|------|------|------|
+| 业务后端 | `mvn test` | **164/164 通过**（0 Failures / 0 Errors / 0 Skipped） | Maven `10.89s`（墙钟 `11.98s`） | 覆盖 Phase A–D 全部 Service、DTO/VO、降级回测与安全校验单测 |
+| 预测服务 | `python -m unittest discover -s tests -v` | **24/24 通过** | `1.404s`（墙钟 `4.27s`） | 含 ONNX `ST_GRU` 推理/降级、`MLP_NN` TTL/LRU 缓存隔离、`X-Trace-Id` 清洗 |
+| 前端代码规范 | `npm run lint`（ESLint） | **通过**（exit 0） | `2.86s` | 零错误 |
+| 前端单元测试 | `npm run test`（Vitest 3.2.7） | **8 个测试文件，40/40 通过** | `4.83s`（墙钟 `5.96s`） | 覆盖 `http` / `wsClient` / `useAlertSse` / `useECharts` / `usePolling` / `metrics` / `dashboardHelpers` / `monitorUtils` |
+| 前端生产构建 | `npm run build`（Vite 6.4.6） | **构建成功** | `6.79s` | 2316 modules；按需引入后 `vendor-echarts` `387.15 kB`（gzip `130.19 kB`） |
+
+### 7.2 Docker Compose 五容器健康状态
+
+执行 `docker compose up -d --build` 后，**5/5 容器全部进入 `healthy`**：
+
+| 容器名 | 镜像 / 端口 | 健康状态 | 运行态摘要 |
+|--------|-------------|----------|------------|
+| `utfp-frontend` | `utfp-frontend:latest`（`0.0.0.0:80->80/tcp`） | `healthy` | Nginx 入口 `http://localhost` |
+| `utfp-backend` | `utfp-backend:latest`（`127.0.0.1:8080->8080/tcp`） | `healthy` | `cacheMode=REDIS`，`redisOnline=true` |
+| `utfp-predict-service` | `utfp-predict-service:latest`（仅内网 `8001/tcp`） | `healthy` | ONNX `ST_GRU` 就绪（`dl_model_ready=true`） |
+| `utfp-mysql` | `mysql:8.0`（内网 `3306/tcp`） | `healthy` | UTF-8mb4 + `Asia/Shanghai` |
+| `utfp-redis` | `redis:7-alpine`（内网 `6379/tcp`） | `healthy` | AOF 持久化开启 |
+
+### 7.3 Phase A–D 核心重构项逐项验收结论
+
+| 验收项 | 验证方式与接口 | 实测结果 | 结论 |
+|--------|----------------|----------|------|
+| 三模型对比预测全栈闭环 | `POST /api/v1/predictions/compare`（`stationId=1, horizonSteps=6`） | 返回 `stGruModelUsed="ST_GRU"`、`dlModelReady=true`、`fallback=false`；指标：`ST_GRU`（MAE `57.84` / RMSE `69.64` / MAPE `9.4%`）、`MLP_NN`（MAE `51.61` / RMSE `63.65` / MAPE `9.66%`）、`EWMA`（MAE `124.64` / RMSE `137.33` / MAPE `17.91%`） | ✅ PASS |
+| `MLP_NN` TTL/LRU 预测缓存 | 同参数连续两次调用 `/api/v1/predictions/compare` | 客户端耗时 `292.73 ms → 52.21 ms`（**-82.2%**）；`predict-service` 内部 `elapsed_ms` **`100 ms → 3 ms`**（**33.3x / -97.0%**），两次 `mlpNn` 序列完全一致 | ✅ PASS |
+| Commons CSV 模板与导入 | `GET /api/v1/records/import-template` + 临时卡口 `POST /api/v1/records/import-csv` | 模板 HTTP 200（`text/csv;charset=UTF-8`，4 行）；导入 HTTP 200（`imported=2, skipped=0, alertsCreated=0, alertsSkippedDuplicate=0, failedRows=[]`），测后已清理 | ✅ PASS |
+| Commons CSV 流式导出 | `GET /api/v1/reports/traffic-export?limit=10` & `/alerts-export` | 均返回 HTTP 200、`text/csv;charset=UTF-8`、含 UTF-8 BOM 与 `X-Trace-Id` 头，分别导出 11 行与 8 行 | ✅ PASS |
+| MyBatis-Plus 物理分页 | `GET /api/v1/stations?page=1&size=5` & `/alerts?page=1&size=5` | 分别返回 `records=5, total=8, page=1, size=5` 与 `records=5, total=7, page=1, size=5` | ✅ PASS |
+| 预警乐观锁并发冲突 | 经 Nginx 5 并发 & 压测 20 并发处置同一工单 | 5 并发严格 `1×200 + 4×409`；20 并发严格 `1×200 + 19×409` | ✅ PASS |
+| Nginx 防护与安全头 | 公网访问 `/actuator*`、`/swagger-ui.html`、`/v3/api-docs` 及首页响应头 | 5 个内部端点全部返回 **HTTP 403**；首页携带 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: strict-origin-when-cross-origin` | ✅ PASS |
+| 全链路 `X-Trace-Id` 透传 | 携带自定义 `X-Trace-Id` 经 Nginx 请求预测对比 | `Nginx → utfp-backend → utfp-predict-service` 三端完整透传，响应头、响应体 `traceId` 与 Python 容器 `[trace=...]` 日志完全一致 | ✅ PASS |
+| `prod` Profile 安全基线核查 | 静态核查 `application-prod.yml` / `ProdSecurityGuard` / `SecurityConfig` / `DataInitializer` / `docker-compose.yml` / `nginx.conf` | 关闭 Swagger/OpenAPI、关闭默认弱口令初始化、强制校验非空/非默认/≥32 字节 `JWT_SECRET`、支持 `CORS_ALLOWED_ORIGINS` 白名单；**运维提示**：`docker-compose.yml` 默认 `${CORS_ALLOWED_ORIGINS:-*}` 会在未设 `.env` 时覆盖 `application-prod.yml` 默认值（触发 `ProdSecurityGuard` WARN），生产开启 `prod` 须在 `.env` 显式配置受信任域名 | ✅ PASS |
+
+### 7.4 高并发压测对照表（`benchmark_concurrency.py --mode full`，6/6 PASS）
+
+| 压测场景 | v2.1.0 Docker 真实 `REDIS`（`dcc138c`） | 本地单机 `CAFFEINE_FALLBACK` 基线（v1.6） | 验收结论 |
+|----------|------------------------------------------|-------------------------------------------|----------|
+| **100 并发冷读大屏 SingleFlight** | **852.38 QPS**（较无缓存 `413.76` **2.06x**），P50 `85.96 ms` / P95 **`109.38 ms`**（-52.5%）/ P99 `111.22 ms`；`200=100/100`，`ΔdbLoads=1`、`Δcoalesced=15`、`Δhits=84` | `2033.02 QPS`（4.91x），P95 降 81.2%，`ΔdbLoads=1` | ✅ PASS |
+| **100 并发稳态热读（500 请求）** | `200=500/500`，**1211.71 QPS**，P50 `64.02 ms` / P95 **`131.15 ms`** / P99 `159.47 ms`；结束命中率 **`97.11%`** | `2224 QPS`（进程内缓存无跨容器网络往返） | ✅ PASS |
+| **50×40 突发异步上报削峰（2000 条）** | `202=50/50`，P50 `41.60 ms` / P95 **`50.82 ms`** / P99 `51.90 ms`，受理 **`35,063.3 条/s`**（Wall `57.04 ms`），排空 `858.37 ms`（`drainedCleanly=True`），端到端落库 **`2,184.81 条/s`**（`persistedDelta=2000`） | 受理 `46,963 条/s`，端到端落库 `3,243 条/s` | ✅ PASS |
+| **20 并发工单处置乐观锁** | 严格 **`1×200 + 19×409`**，静默覆盖 `0`，`enrichedHasVersion=True` | 严格 `1×200 + 19×409` | ✅ PASS |
+| **10 并发同 Key 派单 `@Idempotent`** | 严格 **`1×200 + 9×409`**（真实 Redis 分布式锁） | 严格 `1×200 + 9×409` | ✅ PASS |
+| **全局限流 + `BENCH-TMP` 零残留** | `/auth/login` × 25 返回 `19×200 + 6×429`（第 20 次触发，`Retry-After: 57`）；`cleaned=True`，卡口 `8→8`、记录 `768→768`、汇总还原（`totalStations=8, totalFlow=95418, pendingAlerts=4`） | 429 带 `Retry-After`，零残留 `8/768` | ✅ PASS |
+
+### 7.5 浏览器端到端 E2E 实机验收与截图归档（`http://localhost`，1440×900 / 2x HiDPI）
+
+全业务闭环实机走查结果：**零控制台报错（`consoleErrors: 0`）、零页面异常（`pageErrors: 0`）、零异常请求（`failedRequests: 0`）**，无异常弹窗与敏感信息泄露：
+
+| 业务链路 | 实测验证要点 | 归档截图 | 结论 |
+|----------|--------------|----------|------|
+| 登录与交通态势监控大屏 | `admin/admin123` 登录正常；`@stomp/stompjs` 自动建连（`heart-beat:10000,10000`）；深浅主题切换、济南 GeoJSON 地图、KPI（`95,418` 累计流量 / `25.9 km/h` / `3/8` 拥堵 / `4` 待处理预警）、行政区排名点击联动 24h 曲线；模拟采集推进 +15min 收到 STOMP 实时推送并防抖刷新，清理后基线完全还原 | `docs/images/dashboard-dark.png`、`docs/images/dashboard-light.png` | ✅ PASS |
+| 三模型短时流量预测 | 顶部提示 `ST_GRU 深度学习模型就绪运行`；同屏渲染历史实测及 `ST_GRU` / `MLP_NN` / `EWMA` 三条预测曲线与警戒阈值线（1200 辆/h）；右侧误差卡片与预测峰值（1474 辆/h @ 08:30）及历史任务表完整渲染 | `docs/images/predict-3models.png` | ✅ PASS |
+| 拥堵预警与 AI 调度副驾驶 | 基于 `@microsoft/fetch-event-source` 的 SSE 在线流式生成 378 字三段式疏导预案；多轮追问（`@Tool` 实时查库）流畅输出；一键采纳回填与模拟工单处置闭环正常，测后已还原基线 | `docs/images/alerts-ai-sse.png` | ✅ PASS |
+| 系统运行监控抽屉 | 完整展示当前 `TraceId`、HTTP 请求统计、JVM 堆内存与 GC、缓存命中率与 `REDIS_STREAM + WEBSOCKET`、双熔断器 `CLOSED`、4 组线程池水位、异步上报削峰队列（2,000 受理 / 2,000 落库）与慢接口 `TraceId` 表 | `docs/images/system-monitor.png` | ✅ PASS |
+| 卡口分页、CSV 导入与审计/用户 | `/stations` 分页（`Total 8`）正常；上传非法 CSV 触发 `StationCsvImportDialog` 逐行报错（`新增 0 条 / 失败 1 行`，零脏数据）；`/audit-logs` 与 `/users` 加载无报错 | `docs/images/stations-csv.png` | ✅ PASS |
+
+### 7.6 准出结论（v2.1.0）
+
+- §4 全部 5 项准出标准在本地与 Docker Compose 五容器真实 Redis 全栈环境下均 **100% 达成**（后端 164/164 + 预测 24/24 + 前端 ESLint / Vitest 40/40 / Build + Docker 5/5 healthy + Phase A–D 逐项通过 + 真实 Redis 压测 6/6 PASS + 浏览器全链路 E2E 零报错与 6 张高清截图归档）；GitHub Actions 4-Job 以代码推送后的远端 CI 结果为准。
 

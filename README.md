@@ -48,6 +48,22 @@ UTFP（Urban Traffic Flow Prediction）是一个基于 Web 的城市交通流量
 | 用户与权限 | JWT 登录与登出失效、账号增删改、启停与重置密码，支持管理员（ADMIN）与调度员（DISPATCHER）角色隔离 | ADMIN |
 | 审计与运维监控 | 操作审计日志查询、全链路异常追踪与大屏「📊 运行监控」抽屉（查看服务状态、缓存、线程池、队列与慢接口） | 审计日志：ADMIN；监控抽屉：全部已登录用户 |
 
+### 界面预览
+
+> 以下为 Docker Compose 五容器全栈（真实 Redis 模式）实机运行截图，更多界面截图（浅色主题大屏 `dashboard-light.png`、运行监控抽屉 `system-monitor.png`、卡口分页与 CSV 管理 `stations-csv.png`）见 [docs/images/](docs/images/)。
+
+**交通态势监控大屏（深色主题 · 济南离线地图 / 行政区拥堵排名 / STOMP 实时推送）**
+
+![交通态势监控大屏](docs/images/dashboard-dark.png)
+
+**短时交通流量预测（ST_GRU / MLP_NN / EWMA 三模型同屏对比与误差评估）**
+
+![三模型短时交通流量预测](docs/images/predict-3models.png)
+
+**拥堵预警中心与 DeepSeek AI 调度副驾驶（SSE 流式预案 + 多轮 `@Tool` 追问）**
+
+![拥堵预警中心与AI调度副驾驶](docs/images/alerts-ai-sse.png)
+
 ## 2. 系统架构
 
 ```mermaid
@@ -72,7 +88,7 @@ flowchart LR
 
 | 层 | 技术栈 |
 |----|--------|
-| 前端与网关 | Vue 3.5、Vite 6、Element Plus、ECharts 5、Pinia、Vue Router、原生 WebSocket STOMP 客户端、Nginx |
+| 前端与网关 | Vue 3.5、Vite 6、Element Plus、ECharts 5（`echarts/core` 按需引入）、Pinia、Vue Router、`@stomp/stompjs`（双向心跳）、`@microsoft/fetch-event-source`（POST SSE）、Nginx |
 | 后端 | Spring Boot 3.4.5、Spring Security + JJWT、MyBatis-Plus、Flyway、Spring AI 1.0（OpenAI 兼容协议接入 DeepSeek）、Resilience4j、Redis + Caffeine、WebSocket (STOMP)、springdoc-openapi |
 | 预测服务 | Python FastAPI、ONNX Runtime、NumPy、scikit-learn |
 | 存储 | MySQL 8.0（6 张核心表）、Redis（可选） |
@@ -128,7 +144,7 @@ docker compose down
   - 后端宿主机端口默认仅绑定回环网卡 `127.0.0.1:8080`（可通过 `BACKEND_BIND` / `BACKEND_PORT` 配置），避免公网绕过 Nginx 直接访问 `/actuator/` 或 Swagger；
   - 预测微服务 `predict-service` 仅在 Docker 内网 `expose` `8001` 端口，不对宿主机暴露。
 - **网关与自动初始化**：
-  - [frontend/nginx.conf](frontend/nginx.conf) 内置 SPA History 回退、`/api/v1/alerts/` SSE 无缓冲流式转发、`/ws` WebSocket Upgrade、`X-Trace-Id` 与客户端真实 IP 透传，以及拦截公网 `/actuator` 返回 `403`；
+  - [frontend/nginx.conf](frontend/nginx.conf) 内置 SPA History 回退、`location = /api/v1/alerts` 精确代理（规避尾斜杠 301）、`/api/v1/alerts/` SSE 无缓冲流式转发、`/ws` WebSocket Upgrade、`X-Trace-Id` 与客户端真实 IP 透传、基础安全响应头（`nosniff` / `SAMEORIGIN` / `Referrer-Policy`），以及拦截公网 `/actuator*`、`/swagger-ui*`、`/v3/api-docs*` 返回 `403`；
   - 首次启动时 `mysql` 容器按序执行 `init_schema.sql` 与 `seed_data.sql`（`utf8mb4`），随后后端由 Flyway 完成基线与增量迁移。
 
 ### 4.3 方式二：本地源码启动（开发调试）
@@ -173,7 +189,9 @@ Copy-Item .env.example .env
 |------|--------|------|
 | `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_DB` / `MYSQL_USER` | `127.0.0.1` / `3306` / `utfp_traffic` / `root` | 数据库连接 |
 | `MYSQL_PASSWORD` | `123456` | **必填**，数据库密码 |
-| `JWT_SECRET` | 内置演示密钥 | JWT 签名密钥，至少 32 字节；**不要写成空值**，否则后端启动失败 |
+| `JWT_SECRET` | 内置演示密钥 | JWT 签名密钥，至少 32 字节；**不要写成空值**，否则后端启动失败（`prod` 模式下禁用默认密钥） |
+| `SPRING_PROFILES_ACTIVE` | 空（默认开发/演示） | 设为 `prod` 时激活生产安全基线（强制强 `JWT_SECRET`、关闭默认弱口令初始化与公开 Swagger） |
+| `CORS_ALLOWED_ORIGINS` | `*`（`prod` 下默认 `https://localhost`） | CORS 与 WebSocket STOMP 允许来源白名单（逗号分隔） |
 | `REDIS_ENABLED` / `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | `true` / `127.0.0.1` / `6379` / 空 | Redis 连接，不可用时自动降级 |
 | `PREDICT_SERVICE_URL` | `http://127.0.0.1:8001` | 预测微服务地址 |
 | `DEEPSEEK_API_KEY` | 空 | 留空则使用本地规则引擎 |
@@ -270,29 +288,34 @@ utfp-traffic-prediction/
 ├── .env.example           # 环境变量模板
 ├── sql/                   # 建表脚本、增量迁移脚本（migrations/）、种子数据、CSV 导入样例
 ├── scripts/               # PeMS08 转换脚本（convert_pems.py）、高并发压测脚本（benchmark_concurrency.py）
-├── docs/                  # 工程架构文档（architecture.md）、模拟引擎、压测报告、设计阶段文档
+├── docs/                  # 工程架构文档（architecture.md）、综合测试方案（test_plan.md）、压测报告、模拟引擎、实机截图（images/）与设计阶段文档
 ├── predict-service/       # Python FastAPI 预测微服务（含 Dockerfile）
 │   ├── main.py            #   入口：/health、/models/info、/predict/short-term、/predict/compare、/predict/compare-models（含 X-Trace-Id 中间件）
-│   ├── models/            #   ONNX 时空残差 GRU（dl_gru_model.py + artifacts/）、MLP 残差时序神经网络（mlp_nn_model.py）、EWMA 双指数平滑（ewma_model.py）
+│   ├── models/            #   ONNX 时空残差 GRU（dl_gru_model.py + artifacts/）、MLP 残差时序神经网络与 TTL/LRU 缓存（mlp_nn_model.py）、EWMA 双指数平滑（ewma_model.py）
 │   ├── training/          #   ST_GRU 离线 PyTorch 训练与 ONNX 导出脚本（train_st_gru.py，不进入线上镜像）
 │   ├── utils/             #   MAE / RMSE / MAPE 指标
 │   └── tests/             #   单元测试
 ├── backend/               # Spring Boot 业务后端（含多阶段 Dockerfile）
 │   └── src/main/java/com/utfp/traffic/
-│       ├── controller/    #   11 个 REST 控制器（含高并发流量上报网关、可观测性聚合接口）
-│       ├── service/       #   异步批量上报削峰、模拟实时采集引擎、异步审计日志服务
-│       ├── ai/            #   Spring AI @Tool 业务查询工具
-│       ├── client/        #   预测服务 / DeepSeek 客户端（熔断、限流、真实回测降级、X-Trace-Id 透传）
-│       ├── infra/         #   TraceIdFilter、慢请求采样、两级缓存/SingleFlight/原子锁、@RateLimit/@Idempotent/@AuditLog AOP、Prometheus 指标绑定
-│       ├── security/      #   JWT 生成、校验与过滤器
-│       ├── config/        #   安全、4 组受管线程池 + MdcTaskDecorator、WebSocket、Spring AI、OpenAPI 配置
+│       ├── controller/    #   11 个瘦 REST 控制器（仅负责路由、鉴权与参数校验，含高并发上报网关与可观测性接口）
+│       ├── service/       #   11 个领域服务（Auth / Dashboard / Station / Prediction / Alert / Report / User / Observability / TrafficIngest / TrafficSimulator / AsyncAuditLog）
+│       ├── dto/           #   按领域分包的强类型请求 DTO（alert / prediction / station / user）
+│       ├── vo/            #   强类型响应 VO（alert / dashboard / ingest / prediction / report / station / system / user）与统一分页对象 PageResult
+│       ├── ai/            #   Spring AI @Tool 业务查询工具（TrafficAiTools）
+│       ├── client/        #   PythonPredictClient（RestClient + @CircuitBreaker）、LocalFallbackPredictor（本地回测降级）、DeepSeekClient
+│       ├── infra/         #   TraceIdFilter、SlowRequestTracker、CacheAndLockService、AlertEventBus（Redis Stream MAXLEN）、UserAuthCacheService、@RateLimit/@Idempotent/@AuditLog AOP、UtfpMetricsBinder
+│       ├── security/      #   JwtUtil 与 JwtAuthFilter
+│       ├── config/        #   SecurityConfig、ProdSecurityGuard、DataInitializer、MyBatisPlusConfig、ThreadPoolConfig + MdcTaskDecorator、WebSocketConfig、SpringAiConfig、OpenApiConfig
 │       ├── entity/ mapper/#   MyBatis-Plus 实体与 O(1) 聚合/批量/乐观锁 Mapper
-│       └── common/        #   统一响应（含 traceId）、409/429 业务异常与全局异常处理
+│       └── common/        #   统一响应 ApiResponse（含 traceId）、409/429 业务异常与 GlobalExceptionHandler（404/405/406/500 脱敏）
 └── frontend/              # Vue 3 前端（含多阶段 Dockerfile 与 nginx.conf）
     └── src/
-        ├── views/         #   登录 / 大屏 / 预测 / 预警 / 卡口 / 用户 / 审计
-        ├── components/    #   SystemMonitorDrawer（运行态监控抽屉）等公共组件
-        ├── utils/wsClient.js  # STOMP 实时推送客户端
+        ├── views/         #   登录 / 大屏 / 预测 / 预警 / 卡口 / 用户 / 审计 / 布局
+        ├── components/    #   SystemMonitorDrawer 与按领域拆分的子组件目录：alerts / dashboard / monitor / predict / stations / users（含 __tests__/）
+        ├── composables/   #   useAlertSse（@microsoft/fetch-event-source）、useECharts、usePolling（含 __tests__/）
+        ├── api/           #   http.js（Axios 拦截与 TraceId 提示，含 __tests__/）
+        ├── utils/         #   wsClient.js（@stomp/stompjs 双向心跳）、echarts.js（按需引入）、metrics.js（含 __tests__/）
+        ├── stores/ router/#   Pinia 认证状态与 Vue Router 权限守卫
         └── assets/geo/    #   济南主城区离线 GeoJSON
 ```
 
@@ -322,13 +345,14 @@ utfp-traffic-prediction/
 
 | 模块 | 核心实现与工程设计 | 验证数据与专项文档 |
 |------|--------------------|-------------------|
-| 短时预测与降级 | `ST_GRU`（ONNX Runtime 推理，不足 24 步或不可用时自动降级并如实上报；默认权重基于合成数据训练）、`MLP_NN`（`sklearn` `MLPRegressor` 一阶残差时序 + 空间邻站融合）与 `EWMA`；单模型接口保留 `LSTM` 入参别名并统一返回 `MLP_NN`；服务离线时熔断降级至 Java 本地启发式曲线（真实滚动一步回测）并在界面显式标注非 MLP | 详见 [docs/architecture.md](docs/architecture.md#1-短时交通流量预测与离线降级) |
-| AI 调度助手 | 基于 Spring AI 1.0 `ChatClient` + `@Tool` 实时查库 + 独立 `aiSseExecutor` SSE 推流；Resilience4j 负责熔断与 12 次/分限流，异常或未配置 Key 时降级至本地专家规则引擎 | 详见 [docs/architecture.md](docs/architecture.md#2-ai-调度助手与降级策略) |
-| 高并发读链路 | `uk_station_time` 索引 `O(1)` 聚合 SQL + 两级缓存（SingleFlight 防击穿、`evictEpoch` 防脏回写、±20% TTL 抖动防雪崩、Redis 故障秒级降级 Caffeine）+ 99%+ 零查库 JWT 状态缓存 | **本地单机 `CAFFEINE_FALLBACK`（无 Redis）模式实测**：100 并发冷读大屏 `413.76 → 2033.02 QPS`（4.91x），P95 降 81.2%，回源 `100 → 1`；见 [压测报告](docs/benchmark_v1.6_report.md) |
-| 高并发写与一致 | 4 组有界线程池舱壁隔离；`Semaphore(5000)` 整批原子背压 + 单写者 500ms/200 条去重排序攒批 Upsert；工单 `version` 乐观锁 CAS（冲突返 `409`）、`@Idempotent` 幂等防重与 `@RateLimit`（429 + `Retry-After`） | **本地单机 `CAFFEINE_FALLBACK`（无 Redis）模式实测**：突发受理吞吐（50×40 条）`46,963 条/s`、端到端落库 `3,243 条/s`、20 并发处置严格 `1×200 + 19×409`；见 [压测报告](docs/benchmark_v1.6_report.md) |
-| 实时推送与仿真 | `AlertEventBus` 通过 Redis Stream（降级走本地事件）与 WebSocket STOMP 广播预警和 `TRAFFIC_UPDATED` 防抖刷新；内置可控模拟采集引擎便于端到端演示 | 详见 [docs/simulator.md](docs/simulator.md) |
-| 追踪、监控与审计 | 最高优先级 `TraceIdFilter`（防 CRLF 注入）+ `MdcTaskDecorator` 跨 4 组线程池与 Python 透传；Micrometer/Prometheus 指标 + 大屏「📊 运行监控」抽屉；声明式 `@AuditLog` 异步审计 | 详见 [docs/architecture.md](docs/architecture.md#6-全链路追踪可观测性与安全审计) |
-| 演进与 CI/CD | Flyway（`baseline-on-migrate: true`）管理增量迁移；GitHub Actions 4-Job 并行校验后端/预测单测、前端生产构建与 Docker 多阶段镜像构建 | 见 [.github/workflows/ci.yml](.github/workflows/ci.yml) |
+| 短时预测与降级 | `ST_GRU`（ONNX 轻量时空残差 GRU，默认权重基于合成数据训练）、`MLP_NN`（`MLPRegressor` + 有界 TTL/LRU 预测缓存）与 `EWMA` 三模型 `/predict/compare-models` 全栈闭环；单模型保留 `LSTM` 别名并统一返回 `MLP_NN`；后端以 `RestClient` + `@CircuitBreaker` 保护，离线自动路由至 `LocalFallbackPredictor` 真实回测降级 | 详见 [docs/architecture.md](docs/architecture.md#1-短时交通流量预测与离线降级) |
+| AI 调度助手 | 基于 Spring AI 1.0 `ChatClient` + `@Tool` 实时查库 + 独立 `aiSseExecutor` SSE 推流；前端基于 `@microsoft/fetch-event-source`（`openWhenHidden: true` + 异常阻断防重发）消费流；Resilience4j 熔断与 12 次/分限流，异常或无 Key 时降级至本地规则引擎 | 详见 [docs/architecture.md](docs/architecture.md#2-ai-调度助手与前端-sse-流式消费) |
+| 分层与数据治理 | 11 个瘦 Controller → 11 个领域 Service → Mapper 清晰分层，全面使用强类型 DTO/VO 与 `PageResult<T>`；MyBatis-Plus 物理分页、Apache Commons CSV 200 条/批 `INSERT IGNORE` 导入与 `StreamingResponseBody` + `CSVPrinter` 流式导出（防公式注入） | 详见 [docs/architecture.md](docs/architecture.md#3-后端分层架构分页与-csv-读写治理) |
+| 高并发读链路 | `uk_station_time` 索引 `O(1)` 聚合 SQL + 两级缓存（SingleFlight 防击穿、`evictEpoch` 防脏回写、±20% TTL 抖动防雪崩、Redis 故障秒级降级 Caffeine）+ 99%+ 零查库 JWT 状态缓存 | **v2.1.0 Docker 真实 `REDIS` 实测**：100 并发冷读 `852.38 QPS`（2.06x、P95 降 52.5%、回源 `100→1`）、500 热读 `1211.71 QPS`、命中率 `97.11%`；本地 `CAFFEINE_FALLBACK` 基线 `2033.02 QPS`（4.91x），见 [综合测试方案](docs/test_plan.md) 与 [压测报告](docs/benchmark_v1.6_report.md) |
+| 高并发写与一致 | 4 组有界线程池舱壁隔离；`Semaphore(5000)` 整批原子背压 + 单写者 500ms/200 条去重排序攒批 Upsert；工单 `version` 乐观锁 CAS（冲突返 `409`）、`@Idempotent` 幂等防重与 `@RateLimit`（429 + `Retry-After`） | **v2.1.0 Docker 真实 `REDIS` 实测**：50×40 突发受理 `35,063.3 条/s`、端到端落库 `2,184.81 条/s`、乐观锁 20 并发 `1×200 + 19×409`、幂等 10 并发 `1×200 + 9×409`、零残留清理；本地 `CAFFEINE_FALLBACK` 基线见 [压测报告](docs/benchmark_v1.6_report.md) |
+| 实时推送与仿真 | `AlertEventBus` 通过 Redis Stream（`MAXLEN ~ 10000` 裁剪，降级走本地事件）与 WebSocket STOMP（`@stomp/stompjs` 10s 双向心跳 + 指数退避重连）广播预警和 `TRAFFIC_UPDATED` 防抖刷新；内置可控模拟采集引擎便于端到端演示 | 详见 [docs/architecture.md](docs/architecture.md#6-实时推送模拟采集与前端模块化) 与 [docs/simulator.md](docs/simulator.md) |
+| 追踪、监控与安全 | 最高优先级 `TraceIdFilter` + `MdcTaskDecorator` 跨 4 组线程池与 Python 透传；Micrometer/Prometheus 指标 + 大屏「📊 运行监控」抽屉；`prod` 安全基线（`ProdSecurityGuard` / CORS 白名单 / 关闭弱口令与公开 Swagger / 500 脱敏）与 `@AuditLog` 异步审计 | 详见 [docs/architecture.md](docs/architecture.md#7-全链路追踪可观测性与生产安全基线) |
+| 演进与 CI/CD | Flyway（`baseline-on-migrate: true`）管理增量迁移；GitHub Actions 4-Job 并行校验后端/预测单测、前端 ESLint + Vitest + 生产构建与 Docker 多阶段镜像构建 | 见 [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 
 ## 8. 数据导入与 PeMS 数据集转换
 
@@ -373,7 +397,7 @@ python scripts/convert_pems.py --input pems08.csv --output utfp_import.csv --sta
 # 预测服务单元测试（24 项：含 ST_GRU ONNX 推理与降级上报、MLP LRU+TTL 缓存隔离、零值/越界特征清洗、LSTM 别名返回 MLP_NN、X-Trace-Id CRLF 清洗校验）
 (cd predict-service && ./.venv/bin/python -m unittest discover -s tests -v)
 
-# 前端代码规范检查、Vitest 单元测试（40 项）与生产构建检查
+# 前端代码规范检查、Vitest 单元测试（8 个测试文件 / 40 项）与生产构建检查
 (cd frontend && npm run lint && npm run test && npm run build)
 
 # 高并发压测验证（需后端已运行于 127.0.0.1:8080，压测后自动清理临时卡口 BENCH-TMP）
@@ -389,7 +413,7 @@ Push-Location backend; mvn test; Pop-Location
 # 预测服务单元测试（24 项）
 Push-Location predict-service; .\.venv\Scripts\python.exe -m unittest discover -s tests -v; Pop-Location
 
-# 前端代码规范检查、Vitest 单元测试（40 项）与生产构建检查
+# 前端代码规范检查、Vitest 单元测试（8 个测试文件 / 40 项）与生产构建检查
 Push-Location frontend; npm run lint; npm run test; npm run build; Pop-Location
 
 # 高并发压测验证（需后端已运行于 127.0.0.1:8080）
@@ -477,15 +501,20 @@ lsof -i :8080
    - 前端执行 `npm run build` 后将 `frontend/dist/` 托管至 Nginx，参考 [frontend/nginx.conf](frontend/nginx.conf) 配置 `/api/`、SSE `/api/v1/alerts/`、WebSocket `/ws` 及屏蔽 `/actuator`；
    - Spring Boot 后端默认监听 `0.0.0.0:8080`，手动分离部署时务必配置 `--server.address=127.0.0.1`（或 `SERVER_ADDRESS=127.0.0.1`）或通过系统防火墙/云安全组禁止公网直连 `8080` 与预测服务 `8001`；
    - 预测服务通过 `uvicorn main:app --host 127.0.0.1 --port 8001`（跨机部署时绑定内网 IP）启动，由 `PREDICT_SERVICE_URL` 指向。
-3. **安全加固**：
-   - 设置至少 32 字节的强随机 `JWT_SECRET`，首次登录后立即修改 `admin` / `dispatcher` 默认密码，为 MySQL 创建最小权限专用账号；
-   - `/actuator/health` 已默认配置 `show-details: when-authorized`，`/actuator/prometheus` 与 `/actuator/metrics/**` 要求 `ADMIN` 角色；生产环境建议按需关闭 `springdoc.swagger-ui.enabled=false`。
+3. **生产 `prod` Profile 安全基线与加固**：
+   - **激活 `prod` Profile**：生产环境务必设置 `SPRING_PROFILES_ACTIVE=prod`，自动加载 [application-prod.yml](backend/src/main/resources/application-prod.yml) 并启用以下安全基线：
+     - **强 `JWT_SECRET` 启动强校验**：`utfp.security.reject-default-jwt-secret=true`，`ProdSecurityGuard` 在启动期拒绝空密钥、内置默认演示密钥及长度不足 32 字节（HS256 最低要求）的弱密钥，不满足直接阻断启动；
+     - **精确 CORS / WebSocket 白名单**：通过 `CORS_ALLOWED_ORIGINS` 配置受信任前端域名白名单（逗号分隔，如 `https://traffic.example.com`），不再默认放行 `*`；HTTP CORS（`SecurityConfig`）与 WebSocket STOMP 端点（`WebSocketConfig`）共用该白名单，若仍含 `*`，`ProdSecurityGuard` 会输出显式安全告警。**注意**：`docker-compose.yml` 为兼顾本地一键演示对 `CORS_ALLOWED_ORIGINS` 设有 `${CORS_ALLOWED_ORIGINS:-*}` 兜底，使用 Docker Compose 激活 `SPRING_PROFILES_ACTIVE=prod` 时，务必在 `.env` 中显式填写受信任域名白名单以覆盖默认通配符；
+     - **关闭默认弱口令自动初始化**：`utfp.init.seed-default-users=false`，`DataInitializer` 跳过自动创建 `admin/admin123` 与 `dispatcher/123456`，避免生产库被写入默认弱口令；若沿用已有库，上线前务必修改默认账号密码并为 MySQL 配置最小权限专用账号；
+     - **关闭公开 Swagger / OpenAPI**：`springdoc.api-docs.enabled=false`、`springdoc.swagger-ui.enabled=false`、`utfp.docs.public-enabled=false`，同时 [frontend/nginx.conf](frontend/nginx.conf) 在网关层对 `/actuator*`、`/swagger-ui*`、`/v3/api-docs*` 统一返回 `403` 并下发 `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy` 安全响应头；
+   - **运维端点与异常脱敏**：`/actuator/health` 默认配置 `show-details: when-authorized`，`/actuator/prometheus` 与 `/actuator/metrics/**` 要求 `ADMIN` 角色；`GlobalExceptionHandler` 对 500 内部异常统一返回脱敏提示与 `traceId`，仅在后端日志打印完整堆栈。
 
 ## 12. 相关文档与声明
 
 ### 相关文档
 
 - [核心工程架构与实现细节](docs/architecture.md)
+- [综合测试方案与实测记录](docs/test_plan.md)
 - [高并发压测量化对比报告 (v1.6)](docs/benchmark_v1.6_report.md)
 - [模拟实时采集引擎说明](docs/simulator.md)
 - [需求分析与系统设计说明书](docs/design/需求分析与系统设计说明书.md)（设计阶段文档，最终模型实现以本 README 与代码为准）
