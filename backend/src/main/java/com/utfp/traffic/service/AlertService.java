@@ -324,9 +324,11 @@ public class AlertService {
 
         cacheAndLockService.evictCache(DashboardController.CACHE_KEY_SUMMARY);
         RoadStation st = stationMapper.selectById(handled.getStationId());
+        String rawNote = req.handleNote() != null ? req.handleNote().trim() : "";
+        String notePreview = rawNote.length() > 120 ? rawNote.substring(0, 120) + "..." : rawNote;
         alertEventBus.publishAlertEvent(
                 "ALERT_HANDLED", handled.getId(), handled.getStationId(),
-                st != null ? st.getStationName() : "", "工单已完结：" + req.handleNote());
+                st != null ? st.getStationName() : "", "工单已完结：" + notePreview);
         return handled;
     }
 

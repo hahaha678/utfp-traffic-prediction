@@ -91,7 +91,7 @@ CREATE TABLE `congestion_alert` (
   `ai_advice`     TEXT         NULL COMMENT 'DeepSeek 或本地降级规则生成的疏导预案',
   `status`        TINYINT      NOT NULL DEFAULT 0 COMMENT '工单状态: 0待处理 1已处理',
   `handler_id`    BIGINT       NULL DEFAULT NULL COMMENT '处置人用户 ID',
-  `handle_note`   VARCHAR(500) NULL DEFAULT NULL COMMENT '人工审核与最终处置措施',
+  `handle_note`   TEXT         NULL COMMENT '人工审核与最终处置措施',
   `created_at`    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '预警生成时间',
   `handled_at`    DATETIME     NULL DEFAULT NULL COMMENT '处置完结时间',
   `version`       INT          NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
